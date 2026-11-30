@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 
+from app_config import DEFAULTS, action_for
 from macro_engine import MacroEngine
 
 
@@ -83,6 +84,86 @@ class MacroEngineTests(unittest.TestCase):
         if isinstance(self.dd, BlockingCleanupDD):
             self.dd.cleanup_unblock.set()
         self.assertTrue(self.engine.close())
+
+    def test_held_hx_handoff_finishes_round_and_interval_then_latest_tap(self):
+        self.dd.block_key = "hot"
+        self.engine.submit("a", (("hot", 0), ("hx", 0)), True, .10, wait_for_hx=True)
+        self.assertTrue(self.dd.entered.wait(1))
+        for trigger in ("b", "c"):
+            self.engine.submit(trigger, ((trigger, 0),), wait_for_hx=True)
+            self.engine.release(trigger)
+        self.engine.release("a")
+        self.assertEqual(self.engine.current_triggers(), ("a", "c"))
+        self.dd.unblock.set()
+        self.assertTrue(self.dd.wait_count(3))
+        self.assertEqual(self.dd.calls, ["hot", "hx", "c"])
+        self.assertGreaterEqual(self.dd.times[2] - self.dd.times[1], .095)
+
+    def test_one_shot_then_hot_waits_for_second_hx_after_release(self):
+        cfg = {**DEFAULTS, "bl1": "b", "bl2": "f12", "loop_interval_s": ".08"}
+        for source in ("wm", "bl"):
+            for target in ("sy", "xl"):
+                with self.subTest(source=source, target=target):
+                    offset = len(self.dd.calls)
+                    self.dd.block_key = cfg[source + "2"]
+                    self.dd.entered.clear()
+                    self.dd.unblock.clear()
+                    for skill in (source, target):
+                        trigger = cfg[skill + "1"]
+                        self.engine.submit(trigger, *action_for(cfg, trigger), wait_for_hx=True)
+                        self.engine.release(trigger)
+                        if skill == source:
+                            self.assertTrue(self.dd.entered.wait(1))
+                    self.dd.unblock.set()
+                    self.assertTrue(self.dd.wait_count(offset + 4))
+                    self.assertEqual(self.dd.calls[offset:], [
+                        cfg[source + "2"], cfg["hx2"], cfg[target + "2"], cfg["hx2"]])
+                    self.assertGreaterEqual(self.dd.times[offset + 2] - self.dd.times[offset + 1], .079)
+
+    def test_held_hot_previews_its_own_next_round_until_release(self):
+        for key in ("e", "3"):
+            self.dd.block_key = "hot"
+            self.dd.entered.clear()
+            self.dd.unblock.clear()
+            self.engine.submit(key, (("hot", 0), ("hx", 0)), True, .1, wait_for_hx=True)
+            self.assertTrue(self.dd.entered.wait(1))
+            self.assertEqual(self.engine.overlay_state()[:2], (key, key))
+            self.engine.release(key)
+            self.assertEqual(self.engine.overlay_state()[:2], (key, None))
+            self.dd.unblock.set()
+            self.assertTrue(self.engine.stop(timeout=1))
+
+    def test_progress_stays_on_dispatched_hx_while_next_trigger_waits(self):
+        self.dd.block_key = "hx"
+        self.engine.submit("a", (("hot", 0), ("hx", 0)), False, .20, wait_for_hx=True)
+        self.assertTrue(self.dd.entered.wait(1))
+        self.engine.submit("b", (("next", 0),), wait_for_hx=True)
+        self.assertEqual(self.engine.overlay_state(), ("a", "b", ("a", 1), False))
+        self.dd.unblock.set()
+        deadline = time.monotonic() + 1
+        while not self.engine.overlay_state()[3] and time.monotonic() < deadline:
+            time.sleep(.002)
+        self.assertEqual(self.engine.overlay_state()[2:], (("a", 1), True))
+        self.engine.stop()
+        self.assertEqual(self.engine.overlay_state()[2:], (None, False))
+
+    def test_release_then_switch_preserves_remaining_hx_interval(self):
+        self.engine.submit("a", (("hx", 0),), True, .12, wait_for_hx=True)
+        self.assertTrue(self.dd.wait_count(2))
+        self.engine.release("a")
+        self.engine.submit("b", (("other", 0),), wait_for_hx=True)
+        self.assertTrue(self.dd.wait_count(3))
+        self.assertEqual(self.dd.calls, ["hx", "hx", "other"])
+        self.assertGreaterEqual(self.dd.times[2] - self.dd.times[1], .115)
+
+    def test_stop_discards_skill_waiting_for_second_hx(self):
+        self.engine.submit("a", (("hx", 0),), True, 50, wait_for_hx=True)
+        self.assertTrue(self.dd.wait_count(1))
+        self.engine.submit("b", (("other", 0),), wait_for_hx=True)
+        self.engine.stop()
+        self.engine.submit("c", (("new", 0),))
+        self.assertTrue(self.dd.wait_count(2))
+        self.assertEqual(self.dd.calls, ["hx", "new"])
 
     def test_target_hot_lowest_hx_order_and_delays(self):
         self.engine.submit(

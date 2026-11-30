@@ -35,20 +35,14 @@ if (-not $PythonExe -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf))
 }
 $PythonExe = (Resolve-Path -LiteralPath $PythonExe).ProviderPath
 
-$requiredResources = @('ddhid.63340.dll', 'start.wav', 'stop.wav', 'assets/yunshang.png', 'assets/feitian.png', 'assets/brand.png')
+$requiredResources = @('ddhid.63340.dll', 'start.wav', 'stop.wav', 'assets/yunshang.png', 'assets/feitian.png', 'assets/brand.png', 'assets/keybinding-guide.png')
 $missingResources = @($requiredResources | Where-Object {
     -not (Test-Path -LiteralPath (Join-Path $projectDirectory $_) -PathType Leaf)
 })
 if ($missingResources.Count -gt 0) {
     throw ('Required release resources are missing: ' + ($missingResources -join ', ') + '. Add the matching resource files described in docs/BUILD.md before building.')
 }
-$configSource = Join-Path $projectDirectory 'config.ini'
-if (-not (Test-Path -LiteralPath $configSource -PathType Leaf)) {
-    $configSource = Join-Path $projectDirectory 'config.example.ini'
-}
-if (-not (Test-Path -LiteralPath $configSource -PathType Leaf)) {
-    throw 'Release configuration is missing. Provide config.ini or config.example.ini.'
-}
+$configSource = Join-Path $projectDirectory 'config.example.ini'
 
 $previousPythonPath = $env:PYTHONPATH
 $previousBuildCache = $env:PYINSTALLER_CONFIG_DIR

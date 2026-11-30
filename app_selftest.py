@@ -231,6 +231,7 @@ def run(report_path: Path) -> int:
 
         configured = {
             **module.DEFAULTS,
+            "overlay_toggle": "v",
             "sy_low": "z",
             "xl_low": "x",
             "target_mode": "ally",
@@ -242,7 +243,7 @@ def run(report_path: Path) -> int:
         }
         ui.apply_config(configured)
         require(ui.collect_config() == configured, "new settings failed UI roundtrip")
-        require(ui.ally_check.cget("state") == "normal", "ally workflow checkbox is not available")
+        require(ui.view.widgets["target_after"].get() == module.TARGET_MODES["lowest"], "legacy targeting migration failed")
         check("new_settings_roundtrip")
         ui.toggle_macro()
         require(ui.macro_enabled, "new settings failed to enable")
@@ -250,21 +251,37 @@ def run(report_path: Path) -> int:
         trace("x", ["f5", "f9", "f11"], "lowest_dance_hot_overrides_ally_mode")
         trace("e", ["tab", "f10", "f5", "f11"], "ally_upper_hot_then_lowest_hx")
         trace("3", ["tab", "f9", "f5", "f11"], "ally_dance_hot_then_lowest_hx")
-        trace("r", ["f11"], "other_skill_only_appends_hx")
+        require(ui.overlay.window.state() != "withdrawn", "running overlay hidden")
+        ui.events.put(("press", "v"))
+        ui.events.put(("release", "v"))
+        trace("e", ["f10", "f11"], "manual_target_skips_both_slots")
+        ui.events.put(("press", "v"))
+        ui.events.put(("release", "v"))
+        trace("e", ["tab", "f10", "f5", "f11"], "automatic_target_restored")
+        trace("r", ["f8", "f11"], "wangmu_then_hx")
         suppressed, watched = module.hotkey_sets(ui.active_config)
         require("q" not in suppressed | watched, "direct HX was intercepted")
-        require("r" in watched and "r" not in suppressed, "ordinary skill pass-through changed")
-        check("unchanged_other_skill_bindings")
+        require("r" in suppressed and "r" not in watched, "ordinary skill was not intercepted")
+        check("mapped_skill_bindings")
 
         ui.stop_macro()
         pump_until(lambda: not ui.stopping, "Yunchang macro did not finish stopping")
-        configured.update(target_mode="lowest", low_timing="before_hx")
+        require(ui.overlay.window.state() != "withdrawn" and "助手已停止" in ui.overlay.heading.cget("text"),
+                "stopped overlay should retain its visible status")
+        configured.update(target_before="none", target_after="lowest")
         ui.apply_config(configured)
         ui.toggle_macro()
         trace("e", ["f10", "f5", "f11"], "ordinary_upper_hot_then_lowest_hx")
-        trace("x", ["f9", "f5", "f11"], "dedicated_dance_hot_then_lowest_hx")
+        trace("x", ["f5", "f9", "f11"], "dedicated_dance_selects_lowest_before_hot")
         ui.stop_macro()
         pump_until(lambda: not ui.stopping, "late targeting did not finish stopping")
+
+        configured.update(target_before="lowest", target_after="lowest")
+        ui.apply_config(configured)
+        ui.toggle_macro()
+        trace("e", ["f5", "f10", "f5", "f11"], "independent_slots_both_lowest")
+        ui.stop_macro()
+        pump_until(lambda: not ui.stopping, "two-slot targeting did not finish stopping")
 
         configured = {**configured, "school": "feitian", "ft_loop_ms": "50"}
         ui.apply_config(configured)

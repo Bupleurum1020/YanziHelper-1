@@ -10,20 +10,20 @@ KEY_OPTIONS = ["", *list("abcdefghijklmnopqrstuvwxyz"), *list("1234567890"),
                *(f"f{i}" for i in range(1, 13)), *(f"num{i}" for i in range(10)), "tab", "space"]
 SKILLS = (("上元点鬟", "sy"), ("翔鸾舞柳", "xl"), ("回雪飘摇", "hx"),
           ("风袖低昂", "fx"), ("王母挥袂", "wm"), ("婆罗门", "bl"))
-TARGET_MODES = {"none": "不选人", "lowest": "选最低血量", "ally": "选盟友"}
-LOW_TIMINGS = {"before_hot": "上元／翔舞前", "before_hx": "回雪前"}
+TARGET_MODES = {"none": "助手不选人", "lowest": "选血低", "ally": "选盟友"}
 DEFAULTS = {
+    "overlay_opacity": "100", "overlay_position": "", "overlay_toggle": "",
     "toggle": "f3", "delay_ms": "40", "loop_interval_s": "1.2",
     "hx1": "q", "hx2": "f11", "sy1": "e", "sy2": "f10",
     "xl1": "3", "xl2": "f9", "wm1": "r", "wm2": "f8",
     "fx1": "2", "fx2": "f7", "bl1": "", "bl2": "",
-    "sy_low": "", "xl_low": "", "target_mode": "none", "low_timing": "before_hot",
+    "sy_low": "", "xl_low": "", "target_mode": "none", "advanced_open": "0",
     "target_low_key": "", "target_ally_key": "", "target_delay_ms": "40",
-    "ally_hx_low": "0", "foreground_guard": "0",
+    "target_before": "", "target_after": "", "ally_hx_low": "0", "foreground_guard": "0",
 }
-KEY_FIELDS = ("toggle", *(f"{prefix}{n}" for _, prefix in SKILLS for n in (1, 2)),
+KEY_FIELDS = ("toggle", "overlay_toggle", *(f"{prefix}{n}" for _, prefix in SKILLS for n in (1, 2)),
               "sy_low", "xl_low", "target_low_key", "target_ally_key")
-TRIGGER_LABELS = {"toggle": "总开关", "sy1": "上元普通键", "xl1": "翔舞普通键",
+TRIGGER_LABELS = {"overlay_toggle": "切换助手选人", "toggle": "总开关", "sy1": "上元普通键", "xl1": "翔舞普通键",
                   "sy_low": "上元最低血量键", "xl_low": "翔舞最低血量键",
                   "wm1": "王母普通键", "fx1": "风袖普通键", "bl1": "婆罗门普通键"}
 
@@ -70,17 +70,41 @@ def read_config_file(path: Path) -> dict[str, str]:
         parser.read_file(stream)
     if not parser.has_section("SETTINGS"):
         return {}
-    return {k: v for k, v in parser.items("SETTINGS") if k in DEFAULTS}
+    settings = parser["SETTINGS"]
+    data = {k: v for k, v in settings.items() if k in DEFAULTS}
+    # Migrate the old ordinary lowest-health mode to explicit target slots.
+    if (settings.get("low_timing") == "before_hx" and data.get("target_mode") == "lowest"
+            and not (data.get("target_before") or data.get("target_after"))):
+        data.update(target_before="none", target_after="lowest")
+    return data
 
 
-def write_config_file(path: Path, data: dict[str, str]) -> None:
+def write_config_file(path: Path, data: dict[str, str], *, preserve: bool = False) -> None:
     parser = configparser.ConfigParser(interpolation=None)
-    parser["SETTINGS"] = {k: data.get(k, default) for k, default in DEFAULTS.items()}
+    if preserve and path.exists():
+        with path.open(encoding="utf-8-sig") as stream:
+            parser.read_file(stream)
+    if not parser.has_section("SETTINGS"):
+        parser.add_section("SETTINGS")
+    parser.remove_option("SETTINGS", "low_timing")
+    parser["SETTINGS"].update({k: data.get(k, default) for k, default in DEFAULTS.items()})
     # Replace only after the complete file has been written successfully.
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8") as stream:
         parser.write(stream)
     temporary.replace(path)
+
+
+def target_slots(cfg, dedicated=False):
+    if dedicated:
+        return "lowest", "none"
+    if cfg["target_before"] or cfg["target_after"]:
+        return cfg["target_before"], cfg["target_after"]
+    # Profiles saved before independent slots used a mode, timing and checkbox.
+    mode = cfg["target_mode"]
+    if mode == "lowest":
+        return "lowest", "none"
+    return mode, "lowest" if mode == "ally" and cfg["ally_hx_low"] == "1" else "none"
 
 
 def validate_config(data: dict[str, str]) -> dict[str, str]:
@@ -101,7 +125,7 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
             if key in used_feitian:
                 raise ValueError(f"飞天承华：{label}与{used_feitian[key]}不能使用同一个按键。")
             used_feitian[key] = label
-    optional = (("ft_plant", "迷仙引梦"), *CW_FIELDS)
+    optional = (("ft_plant", "迷仙引梦"), *CW_FIELDS, ("overlay_toggle", "切换助手选人"))
     if macro_mode:
         if not normalize_key(cfg["ft_macro_key"]):
             raise ValueError("请设置游戏内爆发宏快捷键。")
@@ -135,8 +159,8 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
             raise ValueError(f"{label}必须是 {minimum:g} 至 {maximum:g} 之间的有限数字。")
     if cfg["target_mode"] not in TARGET_MODES:
         raise ValueError("请选择有效的选人模式。")
-    if cfg["low_timing"] not in LOW_TIMINGS:
-        raise ValueError("请选择有效的切血低时机。")
+    if cfg["advanced_open"] not in {"0", "1"}:
+        raise ValueError("高级设置页面配置无效。")
     if cfg["ally_hx_low"] not in {"0", "1"}:
         raise ValueError("回雪前选最低血量的配置无效。")
     if cfg["foreground_guard"] not in {"0", "1"}:
@@ -175,27 +199,27 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
     for target in ("target_low_key", "target_ally_key"):
         if cfg[target] and cfg[target] in {cfg[f"{p}{n}"] for _, p in SKILLS for n in (1, 2)}:
             raise ValueError("游戏选人快捷键不能与游戏技能键相同。")
-    for prefix, label in (("sy", "上元"), ("xl", "翔舞")):
-        if cfg[f"{prefix}1"] or cfg[f"{prefix}_low"]:
+    for label, prefix in SKILLS:
+        if prefix == "hx":
+            continue
+        if cfg[f"{prefix}1"] or cfg.get(f"{prefix}_low"):
             if not cfg[f"{prefix}2"] or not cfg["hx2"]:
                 raise ValueError(f"设置{label}触发键后，请同时设置该技能和回雪的游戏第二快捷键。")
-    if any(cfg[f"{p}1"] for p in ("fx", "wm", "bl")) and not cfg["hx2"]:
-        raise ValueError("请设置接回雪使用的游戏第二快捷键。")
     uses_ordinary_hot = bool(cfg["sy1"] or cfg["xl1"])
-    low_needed = bool(cfg["sy_low"] or cfg["xl_low"] or
-                      (uses_ordinary_hot and cfg["target_mode"] == "lowest") or
-                      (uses_ordinary_hot and cfg["target_mode"] == "ally" and cfg["ally_hx_low"] == "1"))
+    slots = target_slots(cfg)
+    if any(slot not in TARGET_MODES for slot in slots):
+        raise ValueError("请分别设置 GCD 前和回雪前的选人模式。")
+    low_needed = cfg["sy_low"] or cfg["xl_low"] or (uses_ordinary_hot and "lowest" in slots)
     if low_needed and not cfg["target_low_key"]:
         raise ValueError("请填写游戏中“选择最低血量”的快捷键。")
-    if uses_ordinary_hot and cfg["target_mode"] == "ally" and not cfg["target_ally_key"]:
+    if uses_ordinary_hot and "ally" in slots and not cfg["target_ally_key"]:
         raise ValueError("请填写游戏中“选择盟友”的快捷键。")
     return cfg
 
 
 def hotkey_sets(cfg: dict[str, str]) -> tuple[set[str], set[str]]:
-    suppressed = {cfg[k] for k in ("sy1", "xl1", "sy_low", "xl_low") if cfg[k]}
-    watched = {cfg[k] for k in ("wm1", "fx1", "bl1") if cfg[k]}
-    return suppressed, watched
+    suppressed = {cfg[k] for k in ("sy1", "xl1", "sy_low", "xl_low", "wm1", "fx1", "bl1") if cfg[k]}
+    return suppressed, set()
 
 
 def action_for(cfg: dict[str, str], trigger: str):
@@ -206,25 +230,17 @@ def action_for(cfg: dict[str, str], trigger: str):
     for prefix in ("sy", "xl"):
         ordinary, lowest = cfg[f"{prefix}1"], cfg[f"{prefix}_low"]
         if trigger and trigger in {ordinary, lowest}:
-            mode = "lowest" if trigger == lowest else cfg["target_mode"]
-            selector = ""
-            low_before_hx = False
-            if mode == "lowest":
-                low_before_hx = cfg["low_timing"] == "before_hx"
-                if not low_before_hx:
-                    selector = cfg["target_low_key"]
-            elif mode == "ally":
-                selector = cfg["target_ally_key"]
-                low_before_hx = cfg["ally_hx_low"] == "1"
+            before, after = target_slots(cfg, dedicated=trigger == lowest)
+            selectors = {"lowest": cfg["target_low_key"], "ally": cfg["target_ally_key"], "none": ""}
             steps = []
-            if selector:
-                steps.append((selector, 0.0))
-            steps.append((cfg[f"{prefix}2"], select_delay if selector else 0.0))
-            if low_before_hx:
-                steps.extend(((cfg["target_low_key"], delay), (cfg["hx2"], select_delay)))
-            else:
-                steps.append((cfg["hx2"], delay))
+            if selectors[before]:
+                steps.append((selectors[before], 0.0))
+            steps.append((cfg[f"{prefix}2"], select_delay if selectors[before] else 0.0))
+            if selectors[after]:
+                steps.append((selectors[after], delay))
+            steps.append((cfg["hx2"], select_delay if selectors[after] else delay))
             return tuple(steps), True, float(cfg["loop_interval_s"])
-    if trigger and trigger in {cfg[k] for k in ("wm1", "fx1", "bl1")}:
-        return ((cfg["hx2"], delay),), False, float(cfg["loop_interval_s"])
+    for prefix in ("wm", "fx", "bl"):
+        if trigger and trigger == cfg[f"{prefix}1"]:
+            return ((cfg[f"{prefix}2"], 0.0), (cfg["hx2"], delay)), False, float(cfg["loop_interval_s"])
     return None

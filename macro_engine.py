@@ -25,6 +25,7 @@ class _Sequence:
     interval: float
     periodic: PeriodicKey | None = None
     released: bool = False
+    wait_for_hx: bool = False
 
 
 class _OutputBlocked(Exception):
@@ -41,7 +42,9 @@ class MacroEngine:
     a tap released before the worker starts. It prevents further repeats and
     interrupts a repeat already in progress. A new submission, ``stop()``, or
     ``close()`` cancels every uncommitted step of the old sequence, even its
-    first iteration. Entering the dispatch critical section commits a step;
+    first iteration. A held repeat marked wait_for_hx instead hands off after
+    the current round and its interval. Stop and close always cancel both.
+    Entering the dispatch critical section commits a step;
     its ``dd.key_press`` must finish so the corresponding key-up can run.
     ``stop()`` returns False while a committed call is still finishing and
     then reports ``("stopped", "")``. Only True or that completion event
@@ -54,15 +57,20 @@ class MacroEngine:
     and reports ``("recovered", "")``. Stopping alone never clears a fault.
     """
 
-    def __init__(self, dd, events_queue, output_allowed=None) -> None:
+    def __init__(self, dd, events_queue, output_allowed=None, *, skip_key=None) -> None:
         self._dd = dd
         self._events = events_queue
         self._output_allowed = output_allowed
+        self._skip_key = skip_key
         self._condition = threading.Condition()
         self._dispatch_lock = threading.Lock()
         self._token = 0
+        self._stop_generation = 0
+        self._hx_until = 0.0
+        self._progress = None
         self._held: set[str] = set()
         self._pending: _Sequence | None = None
+        self._deferred: _Sequence | None = None
         self._active: _Sequence | None = None
         self._closed = False
         self._faulted = False
@@ -89,13 +97,34 @@ class MacroEngine:
             return (not self._dispatching and self._pending is None
                     and self._active is None and not self._recovering)
 
+    def current_triggers(self):
+        with self._condition:
+            current = self._pending or self._active
+            return (current.trigger if current else None,
+                    self._deferred.trigger if self._deferred else None)
+
+    def overlay_state(self):
+        """Snapshot the dispatched step and its handoff without blocking on the driver."""
+        with self._condition:
+            current = self._pending or self._active
+            waiting = self._hx_until > time.monotonic()
+            progress = self._progress
+            if progress and not waiting and (current is None or progress[0] is not current):
+                progress = None
+            next_round = self._deferred
+            if next_round is None and current and current.wait_for_hx and current.repeat and not current.released:
+                next_round = current
+            return (current.trigger if current else None,
+                    next_round.trigger if next_round else None,
+                    (progress[0].trigger, progress[1]) if progress else None, waiting)
+
     def submit(
         self,
         trigger: str,
         steps: tuple[tuple[str, float], ...],
         repeat: bool = False,
         interval: float = 1.2,
-        *, periodic: PeriodicKey | None = None,
+        *, periodic: PeriodicKey | None = None, wait_for_hx: bool = False,
     ) -> bool:
         """Queue the new sequence and return whether it was accepted."""
         trigger = trigger.strip().lower()
@@ -116,10 +145,18 @@ class MacroEngine:
             if self._faulted or self._recovering or self._stopping or trigger in self._held:
                 return False
             self._held.add(trigger)
-            self._token += 1
-            self._pending = _Sequence(
-                self._token, trigger, normalized, bool(repeat), interval, periodic
-            )
+            current = self._pending or self._active
+            defer = (current is not None and current.token == self._token and current.wait_for_hx
+                     and (not current.repeat or not current.released or self._deferred is not None))
+            if not defer:
+                self._token += 1
+            request = _Sequence(self._token, trigger, normalized, bool(repeat), interval,
+                                periodic, wait_for_hx=wait_for_hx)
+            if defer:
+                self._deferred = request
+            else:
+                self._pending = request
+                self._deferred = None
             self._condition.notify_all()
             return True
 
@@ -128,14 +165,18 @@ class MacroEngine:
         trigger = trigger.strip().lower()
         with self._condition:
             self._held.discard(trigger)
-            for sequence in (self._pending, self._active):
+            for sequence in (self._deferred, self._pending, self._active):
                 if sequence is not None and sequence.trigger == trigger:
                     sequence.released = True
             self._condition.notify_all()
 
     def _cancel_locked(self) -> None:
+        self._stop_generation += 1
         self._token += 1
         self._pending = None
+        self._deferred = None
+        self._hx_until = 0.0
+        self._progress = None
         self._recovery_requested = None
         self._recovering = False
         self._held.clear()
@@ -218,7 +259,7 @@ class MacroEngine:
         return (
             self._closed
             or sequence.token != self._token
-            or (not first and sequence.released)
+            or (not first and sequence.released and self._deferred is None)
         )
 
     def _wait(self, sequence: _Sequence, delay: float, first: bool) -> bool:
@@ -232,7 +273,7 @@ class MacroEngine:
                 self._condition.wait(min(remaining, threading.TIMEOUT_MAX))
             return False
 
-    def _send_step(self, sequence: _Sequence, key: str, first: bool) -> bool:
+    def _send_step(self, sequence: _Sequence, key: str, first: bool, index: int) -> bool:
         # Yukki / ssyb [MAC-02]: commit under the dispatch lock before native output.
         # This gate is also used to confirm stop completion. Final validation
         # and the complete down/up pair are one committed dispatch operation.
@@ -248,7 +289,12 @@ class MacroEngine:
                 with self._condition:
                     if self._cancelled_locked(sequence, first):
                         return False
-                self._dd.key_press(key)
+                if self._skip_key is None or not self._skip_key(key):
+                    with self._condition:
+                        if self._cancelled_locked(sequence, first):
+                            return False
+                        self._progress = (sequence, index)
+                    self._dd.key_press(key)
                 return True
             except _OutputBlocked:
                 raise
@@ -264,24 +310,39 @@ class MacroEngine:
 
     def _execute(self, sequence: _Sequence) -> None:
         first = True
+        if sequence.wait_for_hx:
+            with self._condition:
+                generation = self._stop_generation
+                remaining = self._hx_until - time.monotonic()
+            if remaining > 0 and not self._wait(sequence, remaining, first):
+                return
         while True:
             periodic = sequence.periodic
             if periodic is not None and time.monotonic() >= periodic.due_at:
-                if not self._send_step(sequence, periodic.key, first):
+                if not self._send_step(sequence, periodic.key, first, -1):
                     return
                 periodic.due_at = time.monotonic() + periodic.interval
                 if not self._wait(sequence, sequence.interval, first):
                     return
-            for key, delay in sequence.steps:
+            for index, (key, delay) in enumerate(sequence.steps):
                 if not self._wait(sequence, delay, first):
                     return
-                if not self._send_step(sequence, key, first):
+                if not self._send_step(sequence, key, first, index):
                     return
+            if sequence.wait_for_hx:
+                with self._condition:
+                    if generation == self._stop_generation and (not sequence.repeat or not first or not sequence.released):
+                        # Keep the remaining channel time even if the player
+                        # releases the held trigger just before pressing another.
+                        self._hx_until = time.monotonic() + sequence.interval
             if not sequence.repeat:
                 return
             first = False
             if not self._wait(sequence, sequence.interval, first):
                 return
+            with self._condition:
+                if self._deferred is not None:
+                    return
 
     def _release_inputs(self) -> None:
         with self._dispatch_lock:
@@ -363,5 +424,8 @@ class MacroEngine:
                 self._report_failure(exc)
             finally:
                 with self._condition:
+                    if self._deferred is not None and self._pending is None:
+                        self._pending = self._deferred
+                        self._deferred = None
                     self._active = None
                     self._notify_stopped_locked()

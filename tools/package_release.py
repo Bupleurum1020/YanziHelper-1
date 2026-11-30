@@ -155,8 +155,9 @@ def publish_release(project: Path, candidate: Path, config_source: Path) -> Path
     lock_path = build / ".publish.lock"
     with publication_lock(lock_path):
         validate_candidate(candidate, config_source)
-        selected_profile = release / "config.ini" if (release / "config.ini").exists() else config_source
-        validate_profile(selected_profile)
+        selected_profile = release / "config.ini"
+        if selected_profile.exists():
+            validate_profile(selected_profile)
         prepared = _within(build / ("package-" + uuid.uuid4().hex), project)
         if release.exists():
             # Preserve user-exported profiles and other local files as well
@@ -166,8 +167,7 @@ def publish_release(project: Path, candidate: Path, config_source: Path) -> Path
             prepared.mkdir()
         for name in (EXE_NAME, REPORT_NAME):
             shutil.copy2(candidate / name, prepared / name)
-        shutil.copy2(selected_profile, prepared / "config.ini")
-        names = [EXE_NAME, "config.ini", REPORT_NAME]
+        names = [EXE_NAME, REPORT_NAME]
         for name in DOCUMENTS:
             source = project / name
             if source.is_file():
@@ -177,12 +177,12 @@ def publish_release(project: Path, candidate: Path, config_source: Path) -> Path
             if (prepared / name).is_file():
                 names.append(name)
         validate_candidate(prepared, config_source)
-        validate_profile(prepared / "config.ini")
         archive_path = build / ("release-" + uuid.uuid4().hex + ".zip")
         create_archive(prepared, archive_path, names)
         # Detect an edit to the live profile during candidate assembly before
         # moving the release; otherwise that edit would silently disappear.
-        if sha256_file(selected_profile) != sha256_file(prepared / "config.ini"):
+        if (selected_profile.exists() != (prepared / "config.ini").exists() or
+                (selected_profile.exists() and sha256_file(selected_profile) != sha256_file(prepared / "config.ini"))):
             raise RuntimeError("Release configuration changed while assembling the candidate; retry")
         commit_release(project, prepared, archive_path)
     return project / ARCHIVE_NAME
@@ -197,17 +197,13 @@ def publish_minimal_driver_release(
     build = _within(project / "build_release", project)
     candidate = _within(candidate, build)
     destination = _within(project / MINIMAL_DRIVER_ARCHIVE_NAME, project)
-    release_profile = _within(project / "release" / "config.ini", project)
     build.mkdir(parents=True, exist_ok=True)
     with publication_lock(build / ".publish.lock"):
-        selected_profile = release_profile if release_profile.exists() else config_source
         with TemporaryDirectory(prefix="minimal-driver-", dir=build) as staging:
             prepared = Path(staging)
             for name in (EXE_NAME, REPORT_NAME):
                 shutil.copy2(candidate / name, prepared / name)
-            shutil.copy2(selected_profile, prepared / "config.ini")
             validate_candidate(prepared, config_source)
-            validate_profile(prepared / "config.ini")
             driver_target = prepared / "driver"
             driver_target.mkdir()
             for name, expected_hash in DRIVER_FILES.items():
@@ -215,11 +211,9 @@ def publish_minimal_driver_release(
                 shutil.copy2(driver_directory / name, target)
                 if sha256_file(target) != expected_hash:
                     raise ValueError(f"Unsupported DD HID 63340 payload: {name}")
-            names = [EXE_NAME, "config.ini", *(f"driver/{name}" for name in DRIVER_FILES)]
+            names = [EXE_NAME, *(f"driver/{name}" for name in DRIVER_FILES)]
             archive_path = prepared / MINIMAL_DRIVER_ARCHIVE_NAME
             create_archive(prepared, archive_path, names)
-            if sha256_file(selected_profile) != sha256_file(prepared / "config.ini"):
-                raise RuntimeError("Release configuration changed while assembling the candidate; retry")
             os.replace(archive_path, destination)
     return destination
 
@@ -241,9 +235,7 @@ def main() -> None:
         print(f"Validated release configuration: {args.validate_config}")
         return
     project = Path(__file__).resolve().parents[1]
-    config_source = args.config or project / "config.ini"
-    if args.config is None and not config_source.is_file():
-        config_source = project / "config.example.ini"
+    config_source = args.config or project / "config.example.ini"
     if args.verify_candidate is not None:
         validate_candidate(args.verify_candidate, config_source)
         print(f"Verified candidate: {args.verify_candidate}")

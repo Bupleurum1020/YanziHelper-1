@@ -1,5 +1,6 @@
 import configparser
 import queue
+import gc
 import tkinter as tk
 import time
 import unittest
@@ -11,6 +12,11 @@ from unittest.mock import MagicMock, patch
 import YanziHelper as app
 from app_config import DEFAULTS, TARGET_MODES
 from dd_lifecycle import DDDriverSession
+
+
+def tearDownModule():
+    # Finalize destroyed Tk fixtures on their owning thread before worker tests.
+    gc.collect()
 
 
 class AppIntegrationTests(unittest.TestCase):
@@ -54,8 +60,8 @@ class AppIntegrationTests(unittest.TestCase):
         self.root.deiconify()
         self.root.update()
         view = self.ui.view
-        common = {"status", "yunchang", "feitian", "foreground_guard", "import", "export", "save"}
-        fields = set(DEFAULTS) - {"school", "foreground_guard"}
+        common = {"overlay_opacity", "overlay_toggle", "advanced", "status", "yunchang", "feitian", "foreground_guard", "import", "export", "save"}
+        fields = set(DEFAULTS) - {"overlay_toggle", "advanced_open", "overlay_opacity", "overlay_position", "school", "foreground_guard", "target_mode", "ally_hx_low"}
         feitian_fields = {key for key in fields if key.startswith("ft_")}
         for size in ("default", "minimum"):
             if size == "minimum":
@@ -63,11 +69,13 @@ class AppIntegrationTests(unittest.TestCase):
                 self.root.update()
                 self.assertTrue(view.horizontal.winfo_ismapped())
                 self.assertTrue(view.vertical.winfo_ismapped())
-            for school in ("yunchang", "feitian"):
+            for school in ("yunchang", "feitian", "advanced"):
                 with self.subTest(size=size, school=school):
                     view.widgets[school].invoke()
                     self.root.update()
-                    expected = common | (feitian_fields if school == "feitian" else fields - feitian_fields)
+                    dedicated = {"sy_low", "xl_low"}
+                    expected = common | {"advanced": dedicated, "feitian": feitian_fields,
+                                         "yunchang": (fields - feitian_fields - dedicated) | {"keybinding_help", "target_low_key_help", "target_ally_key_help", "timing_help"}}[school]
                     canvas = view.canvas
                     shown = {key for key, item in view.windows.items()
                              if canvas.itemcget(item, "state") != "hidden"}
@@ -110,6 +118,103 @@ class AppIntegrationTests(unittest.TestCase):
                                 reached.add(key)
                     self.assertEqual(reached, expected)
 
+    def test_hover_hints_show_image_or_exact_paths_and_disappear_on_leave(self):
+        view = self.ui.view
+        self.root.attributes("-alpha", 0)
+        self.root.deiconify()
+        self.root.update()
+        for key, text in (("timing_help", "如果2段回雪卡不准，请调节这里的各项时间延迟"),
+                          ("keybinding_help", "快捷键设置方式"),
+                          ("target_low_key_help", "快捷键设置-剑心插件集-选择最低血量队友"),
+                          ("target_ally_key_help", "快捷键设置-目标选择-选择盟友")):
+            badge = view.widgets[key]
+            badge.event_generate("<Enter>")
+            self.root.update_idletasks()
+            labels = view.help_bubble.winfo_children()
+            self.assertEqual(labels[0].cget("text"), text)
+            self.assertEqual(any(getattr(label, "image", None) for label in labels), key == "keybinding_help")
+            badge.event_generate("<Leave>")
+            self.assertIsNone(view.help_bubble)
+
+    def test_overlay_only_switches_by_displayed_hotkey_for_both_assistants(self):
+        for school in ("yunchang", "feitian"):
+            ui = self.ui
+            ui.apply_config({**DEFAULTS, "school": school, "overlay_toggle": "z"})
+            ui.engine = MagicMock(ready=True)
+            ui.toggle_macro()
+            self.assertIn("z", ui.hook._state.suppressed)
+            before = ui.manual_target
+            initial_thumb = ui.overlay.mode_switch.coords(ui.overlay.mode_thumb)
+            ui.events.put(("press", "z"))
+            self.drain()
+            self.assertNotEqual(ui.overlay.mode_switch.coords(ui.overlay.mode_thumb), initial_thumb)
+            self.assertNotEqual(ui.manual_target, before)
+            self.assertEqual(ui.overlay.hotkey_label.cget("text"), "切换键：Z")
+            for label in (ui.overlay.mode_switch, ui.overlay.hotkey_label):
+                label.event_generate("<ButtonPress-1>")
+                label.event_generate("<ButtonRelease-1>")
+            self.root.update_idletasks()
+            self.assertNotEqual(ui.manual_target, before)
+            ui.events.put(("press", "z"))
+            self.drain()
+            self.assertEqual(ui.manual_target, before)
+            ui.toggle_macro()
+
+    def test_overlay_restores_only_reachable_titles_on_current_monitors(self):
+        overlay = self.ui.overlay
+        primary = (0, 32, 1920, 1080)
+        secondary = (-1280, -400, 0, 624)
+        for stored, expected, saved in (
+                ("", "+24+112", ""), ("bad", "+24+112", ""),
+                ("200,100", "+200+100", "200,100"),
+                ("-700,-180", "+-700+-180", "-700,-180"),
+                ("-900,800", "+24+112", ""), ("1905,200", "+24+112", ""),
+                ("300,-30", "+24+112", ""), ("9000,120", "+24+112", "")):
+            with self.subTest(stored=stored), patch.object(overlay, "_work_areas", return_value=[primary, secondary]):
+                overlay.hide()
+                overlay.apply_settings({**DEFAULTS, "overlay_position": stored})
+                overlay.show(["回雪"], False, "运行中")
+                self.root.update_idletasks()
+                self.assertTrue(overlay.window.geometry().endswith(expected), overlay.window.geometry())
+                self.assertEqual(overlay.settings()["overlay_position"], saved)
+        with patch.object(overlay, "_work_areas", return_value=[primary]):
+            overlay.apply_settings({**DEFAULTS, "overlay_position": "-700,-180"})
+            self.assertEqual(overlay.settings()["overlay_position"], "")
+
+    def test_overlay_tracks_dispatched_slots_and_handoff(self):
+        ui = self.ui
+        ui.engine = MagicMock()
+        ui.active_config = {**DEFAULTS, "target_before": "lowest", "target_after": "lowest",
+                            "target_low_key": "f5"}
+        for step in (0, 1, 2, 3):
+            ui.engine.overlay_state.return_value = ("e", "3", ("e", step), step == 3)
+            ui.refresh_overlay_progress()
+            self.assertEqual(ui.overlay.active_step, step)
+        self.assertTrue(ui.overlay.protection_glow.items)
+        self.assertIn("回雪二段保护", ui.overlay.heading.cget("text"))
+        self.assertIn("翔舞", ui.overlay.heading.cget("text"))
+        ui.engine.overlay_state.return_value = (None, None, None, False)
+        ui.refresh_overlay_progress()
+        self.assertFalse(ui.overlay.protection_glow.items)
+        self.assertIsNone(ui.overlay.active_step)
+        self.assertIsNone(ui.overlay.animation)
+
+    def test_feitian_overlay_handles_periodic_cast_and_manual_target_slots(self):
+        ui = self.ui
+        ui.engine = MagicMock()
+        ui.active_config = {**DEFAULTS, "school": "feitian", "ft_plant": "p"}
+        ui.ft_plant_timer = None
+        ui.start_feitian_phase(1)
+        ui.engine.overlay_state.return_value = ("feitian-1", None, ("feitian-1", -1), False)
+        ui.refresh_overlay_progress()
+        self.assertEqual(ui.overlay.last_flow[ui.overlay.active_step], "迷仙引梦")
+        ui.manual_target = True
+        ui.selection_keys = (DEFAULTS["ft_target_key"],)
+        ui.update_overlay()
+        self.assertEqual(ui.overlay.last_flow[ui.overlay.active_step], "迷仙引梦")
+        ui.overlay.hide()
+        self.assertIsNone(ui.overlay.animation)
+
     def test_sidebar_cannot_switch_a_running_profile(self):
         self.ui.engine = MagicMock(ready=True, idle=True)
         view = self.ui.view
@@ -127,34 +232,30 @@ class AppIntegrationTests(unittest.TestCase):
 
     def test_mode_and_extra_keys_round_trip(self):
         data = {**DEFAULTS, "target_mode": "ally", "target_low_key": "f5", "target_ally_key": "tab",
-                "sy_low": "z", "xl_low": "x", "ally_hx_low": "1", "low_timing": "before_hx"}
+                "sy_low": "z", "xl_low": "x", "ally_hx_low": "1"}
         self.ui.apply_config(data)
         self.assertEqual(self.ui.collect_config(), data)
-        self.assertEqual(self.ui.ally_check.cget("state"), "normal")
-        self.ui.cb_target_mode.set(TARGET_MODES["none"])
-        self.ui.update_target_state()
-        self.assertEqual(self.ui.ally_check.cget("state"), "disabled")
+        self.assertEqual(self.ui.view.widgets["target_before"].get(), TARGET_MODES["ally"])
+        self.assertEqual(self.ui.view.widgets["target_after"].get(), TARGET_MODES["lowest"])
 
-    def test_low_timing_availability_follows_changes_to_trigger_keys_and_mode(self):
-        timing = self.ui.cb_low_timing
-        self.assertEqual(timing.cget("values"), ("上元／翔舞前", "回雪前"))
-        self.assertTrue(timing.instate(["disabled"]))
-        for key in (self.ui.cb_sy_low, self.ui.cb_xl_low):
-            key.set("Z")
-            key.event_generate("<<ComboboxSelected>>")
-            self.assertTrue(timing.instate(["readonly", "!disabled"]))
-            key.set("")
-            key.event_generate("<<ComboboxSelected>>")
-            self.assertTrue(timing.instate(["disabled"]))
-        self.ui.cb_target_mode.set(TARGET_MODES["lowest"])
-        self.ui.cb_target_mode.event_generate("<<ComboboxSelected>>")
-        self.assertTrue(timing.instate(["readonly", "!disabled"]))
+    def test_advanced_page_roundtrip_keeps_active_school_and_dedicated_keys(self):
+        self.ui.select_school("feitian")
+        self.ui.select_school("advanced")
+        self.ui.cb_sy_low.set("Z")
+        cfg = self.ui.collect_config()
+        self.assertEqual((cfg["school"], cfg["advanced_open"]), ("feitian", "1"))
+        self.ui.select_school("yunchang")
+        self.ui.apply_config(cfg)
+        self.assertEqual((self.ui.view.school, self.ui.view.page), ("feitian", "advanced"))
+        self.assertEqual(self.ui.cb_sy_low.get(), "Z")
+        self.assertNotIn("low_timing", self.ui.view.widgets)
 
     def test_selected_timing_is_used_for_repeated_lowest_target_on_a_held_key(self):
         self.ui.apply_config({**DEFAULTS, "target_mode": "lowest", "target_low_key": "f5",
                               "delay_ms": "0", "target_delay_ms": "0", "loop_interval_s": "0.05"})
-        timing = self.ui.cb_low_timing
-        timing.set("回雪前")
+        timing = self.ui.view.widgets["target_after"]
+        self.ui.view.widgets["target_before"].set(TARGET_MODES["none"])
+        timing.set(TARGET_MODES["lowest"])
         self.ui.toggle_macro()
         self.assertTrue(timing.instate(["disabled"]))
         self.ui.events.put(("press", "e"))
@@ -356,7 +457,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.ui.events.put(("press", "z"))
         self.ui.events.put(("release", "z"))
         self.drain()
-        fake_engine.submit.assert_called_once_with("z", (("f5", 0.0), ("f10", .04), ("f11", .04)), True, 1.2)
+        fake_engine.submit.assert_called_once_with("z", (("f5", 0.0), ("f10", .04), ("f11", .04)), True, 1.2, wait_for_hx=True)
         fake_engine.release.assert_called_once_with("z")
 
     def test_yunchang_shows_accepted_sequence_until_an_output_error(self):
@@ -655,7 +756,8 @@ class AppIntegrationTests(unittest.TestCase):
         with patch.object(app, "MacroEngine", return_value=fake_engine) as factory:
             self.ui.toggle_macro()
         guard.capture.assert_called_once()
-        factory.assert_called_once_with(self.driver, self.ui.events, output_allowed=guard.allows_output)
+        factory.assert_called_once_with(self.driver, self.ui.events, output_allowed=guard.allows_output,
+                                            skip_key=self.ui.skip_target_key)
         self.assertTrue(self.ui.macro_enabled)
         guard.allows_output.return_value = False
         self.ui.events.put(("press", DEFAULTS["sy1"]))
@@ -676,15 +778,18 @@ class AppIntegrationTests(unittest.TestCase):
 
 
 class ConfigurationLoadFailureTests(unittest.TestCase):
-    def test_legacy_external_profile_keeps_original_timing_with_a_later_bundle_default(self):
+    def test_legacy_profile_gains_missing_fields_and_defaults_to_yanzi(self):
         with TemporaryDirectory(prefix="yanzi-config-test-") as folder:
             bundle, profile = Path(folder) / "bundle.ini", Path(folder) / "config.ini"
-            app.write_config_file(bundle, {**DEFAULTS, "low_timing": "before_hx"})
+            app.write_config_file(bundle, {**DEFAULTS})
             with patch.object(app, "BUNDLED_CONFIG_FILE", bundle), patch.object(app, "CONFIG_FILE", profile):
-                self.assertEqual(app.load_config()["low_timing"], "before_hx")
+                self.assertEqual(app.load_config()["advanced_open"], "0")
+                self.assertEqual(app.read_config_file(profile), app.load_config())
                 profile.write_text("[SETTINGS]\ntarget_mode = lowest\ntarget_low_key = f5\n", encoding="utf-8")
                 cfg = app.load_config()
-                self.assertEqual(cfg["low_timing"], "before_hot")
+                self.assertEqual(cfg, app.read_config_file(profile))
+                self.assertEqual(cfg["school"], "yunchang")
+                self.assertNotIn("low_timing", cfg)
                 self.assertEqual(app.action_for(cfg, "e")[0], (("f5", 0), ("f10", 0.04), ("f11", 0.04)))
 
     def test_valid_external_profile_survives_malformed_bundled_defaults(self):
@@ -703,9 +808,7 @@ class ConfigurationLoadFailureTests(unittest.TestCase):
             with patch.object(app, "BUNDLED_CONFIG_FILE", bundle), patch.object(app, "CONFIG_FILE", profile):
                 with self.assertRaises(configparser.Error):
                     app.load_config()
-                profile.write_text("[SETTINGS]\nsy1 = f3\n", encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    app.load_config()
+                self.assertFalse(profile.exists())
 
     def test_opening_and_closing_malformed_profile_preserves_original_bytes(self):
         with TemporaryDirectory(prefix="yanzi-config-test-") as folder:

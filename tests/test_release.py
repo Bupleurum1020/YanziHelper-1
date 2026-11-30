@@ -93,15 +93,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.snapshot(backup), before)
         with ZipFile(archive) as result:
             self.assertNotIn("saved-profile.ini", result.namelist())
-            for name in (package.EXE_NAME, "config.ini", package.REPORT_NAME, *package.DOCUMENTS):
+            self.assertNotIn("config.ini", result.namelist())
+            for name in (package.EXE_NAME, package.REPORT_NAME, *package.DOCUMENTS):
                 self.assertEqual(result.read(name), (release / name).read_bytes())
 
-    def test_first_publication_uses_validated_build_profile(self):
+    def test_first_publication_leaves_config_creation_to_app(self):
         candidate, config = self.fixture(existing=False)
         package.publish_release(self.project, candidate, config)
-        self.assertEqual((self.project / "release" / "config.ini").read_bytes(), config.read_bytes())
+        self.assertFalse((self.project / "release" / "config.ini").exists())
 
-    def test_minimal_driver_zip_contains_only_app_config_and_vendor_driver(self):
+    def test_minimal_driver_zip_contains_only_app_and_vendor_driver(self):
         candidate, config = self.fixture()
         vendor, hashes = self.driver_fixture()
         (vendor / "unused.txt").write_text("unrelated file", encoding="utf-8")
@@ -111,9 +112,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(archive, self.project / package.MINIMAL_DRIVER_ARCHIVE_NAME)
         self.assertEqual(self.snapshot(), before)
         with ZipFile(archive) as result:
-            self.assertEqual(result.namelist(), [package.EXE_NAME, "config.ini", *(f"driver/{name}" for name in hashes)])
+            self.assertEqual(result.namelist(), [package.EXE_NAME, *(f"driver/{name}" for name in hashes)])
             self.assertEqual(result.read(package.EXE_NAME), (candidate / package.EXE_NAME).read_bytes())
-            self.assertEqual(result.read("config.ini"), before[0]["config.ini"])
             for name in hashes:
                 self.assertEqual(result.read(f"driver/{name}"), (vendor / name).read_bytes())
 

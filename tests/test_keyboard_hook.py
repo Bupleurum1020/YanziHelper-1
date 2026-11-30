@@ -156,6 +156,22 @@ class KeyboardHookTests(unittest.TestCase):
         return self.hook._callback(HC_ACTION, WM_KEYDOWN if down else WM_KEYUP,
                                    ctypes.addressof(event))
 
+    def test_modifier_chord_passes_full_hold_without_triggering(self):
+        backend = self.hook._backend = FakeBackend()
+        for modifier in (0x10, 0x11, 0x12, 0x5B, 0x5C):
+            for key in ("f3", "e", "r"):
+                with self.subTest(modifier=modifier, key=key):
+                    backend.held_keys.add(modifier)
+                    self.assertEqual(self.callback_key(VK_CODES[key], 0, True), 99)
+                    backend.held_keys.clear()
+                    self.assertEqual(self.callback_key(VK_CODES[key], 0, True), 99)
+                    self.assertEqual(self.callback_key(VK_CODES[key], 0, False), 99)
+                    self.assertTrue(self.events.empty())
+        self.assertEqual(self.callback_key(VK_CODES["e"], 0, True), 1)
+        backend.held_keys.add(0x11)
+        self.assertEqual(self.callback_key(VK_CODES["e"], 0, False), 1)
+        self.assertEqual(list(self.events.queue), [("press", "e"), ("release", "e")])
+
     def test_close_wakes_blocked_loop_unhooks_and_joins(self):
         backend = FakeBackend()
         with patch("keyboard_hook._Win32Backend", return_value=backend):
