@@ -127,13 +127,51 @@ class AppIntegrationTests(unittest.TestCase):
 
     def test_mode_and_extra_keys_round_trip(self):
         data = {**DEFAULTS, "target_mode": "ally", "target_low_key": "f5", "target_ally_key": "tab",
-                "sy_low": "z", "xl_low": "x", "ally_hx_low": "1"}
+                "sy_low": "z", "xl_low": "x", "ally_hx_low": "1", "low_timing": "before_hx"}
         self.ui.apply_config(data)
         self.assertEqual(self.ui.collect_config(), data)
         self.assertEqual(self.ui.ally_check.cget("state"), "normal")
         self.ui.cb_target_mode.set(TARGET_MODES["none"])
         self.ui.update_target_state()
         self.assertEqual(self.ui.ally_check.cget("state"), "disabled")
+
+    def test_low_timing_availability_follows_changes_to_trigger_keys_and_mode(self):
+        timing = self.ui.cb_low_timing
+        self.assertEqual(timing.cget("values"), ("上元／翔舞前", "回雪前"))
+        self.assertTrue(timing.instate(["disabled"]))
+        for key in (self.ui.cb_sy_low, self.ui.cb_xl_low):
+            key.set("Z")
+            key.event_generate("<<ComboboxSelected>>")
+            self.assertTrue(timing.instate(["readonly", "!disabled"]))
+            key.set("")
+            key.event_generate("<<ComboboxSelected>>")
+            self.assertTrue(timing.instate(["disabled"]))
+        self.ui.cb_target_mode.set(TARGET_MODES["lowest"])
+        self.ui.cb_target_mode.event_generate("<<ComboboxSelected>>")
+        self.assertTrue(timing.instate(["readonly", "!disabled"]))
+
+    def test_selected_timing_is_used_for_repeated_lowest_target_on_a_held_key(self):
+        self.ui.apply_config({**DEFAULTS, "target_mode": "lowest", "target_low_key": "f5",
+                              "delay_ms": "0", "target_delay_ms": "0", "loop_interval_s": "0.05"})
+        timing = self.ui.cb_low_timing
+        timing.set("回雪前")
+        self.ui.toggle_macro()
+        self.assertTrue(timing.instate(["disabled"]))
+        self.ui.events.put(("press", "e"))
+        self.drain()
+        deadline = time.monotonic() + 2
+        while self.driver.key_press.call_count < 6 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.ui.events.put(("release", "e"))
+        self.drain()
+        keys = [call.args[0] for call in self.driver.key_press.call_args_list]
+        self.assertEqual(keys[:6], ["f10", "f5", "f11"] * 2)
+        deadline = time.monotonic() + 2
+        while not self.ui.engine.idle and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(self.ui.engine.idle)
+        self.ui.toggle_macro()
+        self.assertTrue(timing.instate(["readonly", "!disabled"]))
 
     def test_feitian_loop_burst_and_manual_confirmations(self):
         self.ui.apply_config({**DEFAULTS, "school": "feitian", "ft_loop_ms": "20", "ft_burst_ms": "20"})
@@ -638,6 +676,17 @@ class AppIntegrationTests(unittest.TestCase):
 
 
 class ConfigurationLoadFailureTests(unittest.TestCase):
+    def test_legacy_external_profile_keeps_original_timing_with_a_later_bundle_default(self):
+        with TemporaryDirectory(prefix="yanzi-config-test-") as folder:
+            bundle, profile = Path(folder) / "bundle.ini", Path(folder) / "config.ini"
+            app.write_config_file(bundle, {**DEFAULTS, "low_timing": "before_hx"})
+            with patch.object(app, "BUNDLED_CONFIG_FILE", bundle), patch.object(app, "CONFIG_FILE", profile):
+                self.assertEqual(app.load_config()["low_timing"], "before_hx")
+                profile.write_text("[SETTINGS]\ntarget_mode = lowest\ntarget_low_key = f5\n", encoding="utf-8")
+                cfg = app.load_config()
+                self.assertEqual(cfg["low_timing"], "before_hot")
+                self.assertEqual(app.action_for(cfg, "e")[0], (("f5", 0), ("f10", 0.04), ("f11", 0.04)))
+
     def test_valid_external_profile_survives_malformed_bundled_defaults(self):
         with TemporaryDirectory(prefix="yanzi-config-test-") as folder:
             bundle, profile = Path(folder) / "bundle.ini", Path(folder) / "config.ini"

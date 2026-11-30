@@ -44,11 +44,12 @@ class AppConfigTests(unittest.TestCase):
         self.assertEqual((cfg["toggle"], cfg["sy1"], cfg["xl1"]), ("f4", "a", "s"))
         self.assertEqual((cfg["sy_low"], cfg["xl_low"], cfg["target_mode"]), ("", "", "none"))
         self.assertEqual(cfg["ally_hx_low"], "0")
+        self.assertEqual(cfg["low_timing"], "before_hot")
         self.assertEqual(action_for(cfg, "a"), ((("f10", 0.0), ("f11", 0.06)), True, 1.4))
         self.assertEqual(action_for(cfg, "s"), ((("f9", 0.0), ("f11", 0.06)), True, 1.4))
 
     def test_config_write_read_roundtrip_preserves_all_new_controls(self):
-        cfg = self.configured(target_mode="ally", ally_hx_low="1", loop_interval_s="1.7")
+        cfg = self.configured(target_mode="ally", ally_hx_low="1", low_timing="before_hx", loop_interval_s="1.7")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.ini"
             path.write_text("old contents", encoding="utf-8")
@@ -82,6 +83,26 @@ class AppConfigTests(unittest.TestCase):
                     cfg = self.configured(target_mode=mode)
                     self.assertEqual(action_for(cfg, trigger), (expected, True, 1.2))
 
+    def test_later_timing_selects_once_at_hx_for_ordinary_lowest_and_dedicated_keys(self):
+        for mode in ("none", "lowest", "ally"):
+            cfg = self.configured(target_mode=mode, low_timing="before_hx", ally_hx_low="1",
+                                  loop_interval_s="1.6")
+            for ordinary, dedicated, output in (("e", "t", "f10"), ("3", "y", "f9")):
+                triggers = (ordinary, dedicated) if mode == "lowest" else (dedicated,)
+                for trigger in triggers:
+                    with self.subTest(mode=mode, trigger=trigger):
+                        self.assertEqual(action_for(cfg, trigger),
+                                         (((output, 0), ("f5", 0.04), ("f11", 0.07)), True, 1.6))
+
+    def test_timing_preserves_ordinary_manual_and_ally_targeting(self):
+        for mode in ("none", "ally"):
+            for checkbox in ("0", "1"):
+                early = self.configured(target_mode=mode, low_timing="before_hot", ally_hx_low=checkbox)
+                late = self.configured(target_mode=mode, low_timing="before_hx", ally_hx_low=checkbox)
+                for trigger in ("e", "3"):
+                    with self.subTest(mode=mode, ally_hx_low=checkbox, trigger=trigger):
+                        self.assertEqual(action_for(early, trigger), action_for(late, trigger))
+
     def test_ally_hot_can_switch_to_lowest_before_hx(self):
         cfg = self.configured(target_mode="ally", ally_hx_low="1")
         for trigger, output in (("e", "f10"), ("3", "f9")):
@@ -91,7 +112,7 @@ class AppConfigTests(unittest.TestCase):
                     ((("f6", 0), (output, 0.07), ("f5", 0.04), ("f11", 0.07)), True, 1.2),
                 )
 
-    def test_dedicated_lowest_keys_override_all_modes_and_ally_checkbox(self):
+    def test_default_timing_of_dedicated_keys_is_independent_of_ordinary_mode(self):
         for mode in ("none", "lowest", "ally"):
             for checkbox in ("0", "1"):
                 cfg = self.configured(target_mode=mode, ally_hx_low=checkbox)
@@ -227,6 +248,7 @@ class AppConfigTests(unittest.TestCase):
             {"xl2": ""},
             {"hx2": ""},
             {"target_mode": "invalid"},
+            {"low_timing": "invalid"},
             {"ally_hx_low": "yes"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

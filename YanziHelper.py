@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from app_config import (DEFAULTS, FEITIAN_GROUPS, TARGET_MODES, action_for, cw_finisher, feitian_steps,
+from app_config import (DEFAULTS, FEITIAN_GROUPS, LOW_TIMINGS, TARGET_MODES, action_for, cw_finisher, feitian_steps,
                         hotkey_sets, normalize_key, read_config_file,
                         validate_config, write_config_file)
 from keyboard_hook import KeyboardHook
@@ -36,6 +36,9 @@ def load_config():
     # A valid user profile must remain usable even if an older executable
     # contains a malformed bundled default. Never hide errors in that profile.
     external = read_config_file(CONFIG_FILE)
+    if external:
+        # Older profiles always selected lowest health before the HoT.
+        external.setdefault("low_timing", DEFAULTS["low_timing"])
     if BUNDLED_CONFIG_FILE == CONFIG_FILE:
         return {**DEFAULTS, **external}
     try:
@@ -126,9 +129,11 @@ class YanziHelper:
                     self.key_combos[field].config(state="disabled" if macro else "readonly")
 
     def update_target_state(self):
-        state = "normal" if (not self.macro_enabled and not self.stopping and self.pending_enable_config is None and
-                             not self.closing and self.cb_target_mode.get() == TARGET_MODES["ally"]) else "disabled"
-        self.ally_check.config(state=state)
+        editable = not (self.macro_enabled or self.stopping or self.pending_enable_config is not None or self.closing)
+        mode = self.cb_target_mode.get()
+        self.ally_check.config(state="normal" if editable and mode == TARGET_MODES["ally"] else "disabled")
+        uses_low = mode == TARGET_MODES["lowest"] or self.cb_sy_low.get() or self.cb_xl_low.get()
+        self.cb_low_timing.config(state="readonly" if editable and uses_low else "disabled")
 
     def set_all_state(self, enable):
         self.view.lock_navigation(not enable)
@@ -145,6 +150,8 @@ class YanziHelper:
         data.update({key: entry.get().strip() for key, entry in self.entries.items()})
         mode = self.cb_target_mode.get()
         data["target_mode"] = next((key for key, label in TARGET_MODES.items() if label == mode), mode)
+        timing = self.cb_low_timing.get()
+        data["low_timing"] = next((key for key, label in LOW_TIMINGS.items() if label == timing), timing)
         data["ally_hx_low"] = "1" if self.ally_hx_low.get() else "0"
         data["foreground_guard"] = "1" if self.foreground_guard_enabled.get() else "0"
         data["school"] = self.view.school
@@ -163,6 +170,7 @@ class YanziHelper:
             entry.delete(0, tk.END)
             entry.insert(0, merged[key])
         self.cb_target_mode.set(TARGET_MODES.get(merged["target_mode"], merged["target_mode"]))
+        self.cb_low_timing.set(LOW_TIMINGS.get(merged["low_timing"], merged["low_timing"]))
         self.ally_hx_low.set(merged["ally_hx_low"] == "1")
         self.foreground_guard_enabled.set(merged["foreground_guard"] == "1")
         self.update_target_state()

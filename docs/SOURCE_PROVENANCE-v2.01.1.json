@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "description": "Publication snapshot, not an assertion of original creation time or exclusive authorship. See NOTICE.md and docs/PROVENANCE.md.",
+  "markers": [
+    "Yukki",
+    "ssyb"
+  ],
+  "generated_at_utc": "2026-11-30T10:33:07+00:00",
+  "files": [
+    {
+      "path": "YanziHelper.py",
+      "sha256": "35322b7869b0261c8f90155530f14ba8036f7e89b89fb37539107c6bb49d37a8"
+    },
+    {
+      "path": "app_config.py",
+      "sha256": "b80cb80a2ddb6da2da3be8573baae8e413b6ca65caa212bc04befa387d123496"
+    },
+    {
+      "path": "app_selftest.py",
+      "sha256": "30117f08d6fa80df5bad9c0a90dd20af394b28165c470867cb7d9265d43426df"
+    },
+    {
+      "path": "dd_device.py",
+      "sha256": "bb51d0c4d7a1d249b34ea6c2a831c1e178399b9ec3d5db7913cc631657069721"
+    },
+    {
+      "path": "dd_install.py",
+      "sha256": "ab93400a79aa835f3fbb84756f2c25ce3a9ff7f4bd964ba50638fb6ee5ba5cee"
+    },
+    {
+      "path": "dd_lifecycle.py",
+      "sha256": "95588290eb147198c893ed61a7c5bd22276a90b7232b3acca4469f7bae7ced95"
+    },
+    {
+      "path": "dd_lifecycle_check.py",
+      "sha256": "6acaa18d06c15a4c83b65cebee9ed45999230aa14ffe9c3f5d08ff2cb69f1715"
+    },
+    {
+      "path": "desktop_art.py",
+      "sha256": "f0f30068ef8b8d4041c5bba1c1d1bf6ff650aee47e5e5fce9d322fbf1be277b5"
+    },
+    {
+      "path": "desktop_ui.py",
+      "sha256": "77cac19ba93936416cc3afc7a54dc8b4afada511970037094e6b296f4c85b171"
+    },
+    {
+      "path": "foreground_guard.py",
+      "sha256": "5b13cf82d59e8708f8378cfd3a9e3a617c195e4bd4d5590c3900652f6d66a2ed"
+    },
+    {
+      "path": "key_capture.py",
+      "sha256": "6df10950c169b982537dc61c9642b464c326fbfeb9c4da04e2d53e957433e06e"
+    },
+    {
+      "path": "keyboard_hook.py",
+      "sha256": "5efabf84ab55c6834feee4f53548c4da4353f22301fbc077b8631ac8b53c86c5"
+    },
+    {
+      "path": "macro_engine.py",
+      "sha256": "79d529f7d6fb032186fb80c1d5898b8609c13f2bde3d083388c1037877867b4a"
+    },
+    {
+      "path": "pydd.py",
+      "sha256": "84f198a7f15025460ea7bc82a3c4d50ba99284220fcd1ab9b93abe577978b39b"
+    }
+  ]
+}

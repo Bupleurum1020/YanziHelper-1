@@ -6,7 +6,7 @@ from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from app_config import CW_FIELDS, FEITIAN_GROUPS, KEY_FIELDS, KEY_OPTIONS, SKILLS, TARGET_MODES
+from app_config import CW_FIELDS, FEITIAN_GROUPS, KEY_FIELDS, KEY_OPTIONS, LOW_TIMINGS, SKILLS, TARGET_MODES
 from desktop_art import Backdrops
 
 
@@ -95,6 +95,8 @@ class DesktopUI:
             cb = ttk.Combobox(canvas, values=options, state="readonly", font=self.font(BODY))
             cb.set(app.cfg[key].upper())
             cb.bind("<<ComboboxSelected>>", lambda event: app.refresh_hotkey_cache())
+            if key in ("sy_low", "xl_low"):
+                cb.bind("<<ComboboxSelected>>", lambda event: app.update_target_state(), add="+")
             self.widgets[key] = app.key_combos[key] = cb
             setattr(app, f"cb_{key}", cb)
             app.all_combos.append(cb)
@@ -104,6 +106,11 @@ class DesktopUI:
         app.cb_target_mode.bind("<<ComboboxSelected>>", lambda event: app.update_target_state())
         self.widgets["target_mode"] = app.cb_target_mode
         app.all_combos.append(app.cb_target_mode)
+        app.cb_low_timing = ttk.Combobox(canvas, state="readonly", values=list(LOW_TIMINGS.values()),
+                                         font=self.font(BODY))
+        app.cb_low_timing.set(LOW_TIMINGS.get(app.cfg["low_timing"], app.cfg["low_timing"]))
+        self.widgets["low_timing"] = app.cb_low_timing
+        app.all_combos.append(app.cb_low_timing)
         for key in ("delay_ms", "loop_interval_s", "target_delay_ms", "ft_loop_ms", "ft_burst_ms"):
             entry = ttk.Entry(canvas, font=self.font(BODY))
             entry.insert(0, app.cfg[key])
@@ -401,9 +408,9 @@ class DesktopUI:
                 self.text(left + CARD_PAD, y, label)
                 self.control(key, left + value_offset, y, field_width)
             self.control("ally_hx_low", left + CARD_PAD - 4, first + 3 * gap, 174, 25)
-            right_fields = (("接回雪延迟", "delay_ms", "ms"), ("二段回雪时间", "loop_interval_s", "s"),
+            right_fields = (("切血低时机", "low_timing", ""), ("接回雪延迟", "delay_ms", "ms"),
+                            ("二段回雪时间", "loop_interval_s", "s"),
                             ("选人后等待", "target_delay_ms", "ms"))
-            tip = "上元、翔舞长按重复，松开停止重复。"
         else:
             self.control("ft_use_macro", left + CARD_PAD - 4, first, 164, 26)
             self.text(left + CARD_PAD, first + gap, "游戏内宏按键")
@@ -412,14 +419,13 @@ class DesktopUI:
             self.text(left + CARD_PAD, first + 3 * gap, "使用游戏宏时，见碧蝶后按通用确认键。", CAPTION, color=MUTED)
             right_fields = (("刷血按键间隔", "ft_loop_ms", "ms"), ("爆发按键间隔", "ft_burst_ms", "ms"),
                             ("迷仙引梦", "ft_plant", ""))
-            tip = "迷仙引梦每 20 秒补放，留空关闭。"
+            self.text(other + CARD_PAD, first + 3 * gap, "迷仙引梦每 20 秒补放，留空关闭。", CAPTION, color=MUTED)
         for i, (label, key, unit) in enumerate(right_fields):
             y = first + i * gap
             self.text(other + CARD_PAD, y, label)
             self.control(key, other + value_offset, y, field_width)
             if unit:
                 self.text(other + value_offset + field_width + 9, y, unit, COLUMN_LABEL, color=MUTED)
-        self.text(other + CARD_PAD, first + 3 * gap, tip, CAPTION, color=MUTED)
 
     def _footer(self, left, right, foot, h):
         y = (foot + h - 10) / 2

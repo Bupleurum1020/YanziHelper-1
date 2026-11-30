@@ -258,6 +258,14 @@ def run(report_path: Path) -> int:
 
         ui.stop_macro()
         pump_until(lambda: not ui.stopping, "Yunchang macro did not finish stopping")
+        configured.update(target_mode="lowest", low_timing="before_hx")
+        ui.apply_config(configured)
+        ui.toggle_macro()
+        trace("e", ["f10", "f5", "f11"], "ordinary_upper_hot_then_lowest_hx")
+        trace("x", ["f9", "f5", "f11"], "dedicated_dance_hot_then_lowest_hx")
+        ui.stop_macro()
+        pump_until(lambda: not ui.stopping, "late targeting did not finish stopping")
+
         configured = {**configured, "school": "feitian", "ft_loop_ms": "50"}
         ui.apply_config(configured)
         offset = len(recorder.snapshot())
