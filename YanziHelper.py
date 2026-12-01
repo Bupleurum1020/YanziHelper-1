@@ -21,9 +21,10 @@ from macro_engine import MacroEngine, PeriodicKey
 from pydd import DDError, DDInitializationError, PyDD
 from foreground_guard import ForegroundGuard
 from dd_lifecycle import APP_MUTEX, DDDriverSession, ProcessHandles, StopRequestError, ensure_administrator, run_guardian
-from dd_device import SERVICE, SERVICE_RUNNING, SERVICE_STOPPED, InstallationRestartRequired, RestartRequired
+from dd_device import (SERVICE, SERVICE_RUNNING, SERVICE_STOPPED, EnableRestartRequired,
+                       InstallationRestartRequired, RestartRequired)
 
-APP_VERSION = "v2.02.1"
+APP_VERSION = "v2.02.2"
 BASE_DIR = Path(__file__).resolve().parent
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BASE_DIR
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -334,7 +335,7 @@ class YanziHelper:
         if isinstance(exc, InstallationRestartRequired):
             title = status = "DD 安装需要重启"
         elif isinstance(exc, RestartRequired):
-            title = status = "DD 停用待完成"
+            title = status = "DD 启用需要重启" if isinstance(exc, EnableRestartRequired) else "DD 停用待完成"
             if isinstance(exc.snapshot, dict) and "service_state" in exc.snapshot:
                 snapshot = exc.snapshot
                 state = snapshot["service_state"]
@@ -344,7 +345,7 @@ class YanziHelper:
                     runtime = "已启动" if device["started"] else "处于停止状态"
                     disabled = "已标记为禁用" if device["configured_disabled"] else "禁用标记为 0"
                     details.append(f"虚拟设备 {device['instance']} {runtime}，{disabled}（设备问题代码 {device['problem']}）。")
-                message = "\n".join(details)
+                message = "\n".join([message, *details])
             message += ("\n\n请保存工作，在 Windows 电源菜单选择「重新启动」，然后再次启用妍姿助手。"
                         "\n如果已经重启仍看到此提示，请查看程序目录中 dd-driver-status.json 的本次记录。")
         self.stop_macro(status)
@@ -794,6 +795,8 @@ class YanziHelper:
                                      f"{exc}\n程序将退出，由独立监护进程继续尝试停用。"
                                      "当前尚未确认驱动停止；请检查 dd-driver-status.json，必要时重启系统。",
                                      parent=self.root)
+            except EnableRestartRequired as exc:
+                messagebox.showerror("DD 启用需要重启", str(exc), parent=self.root)
             except RestartRequired as exc:
                 messagebox.showerror("DD 停用需要重启",
                                      f"{exc}\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。",

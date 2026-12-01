@@ -19,12 +19,14 @@ import sys
 import tempfile
 import time
 
-from dd_device import DDDeviceController, DeviceError, InstallationRestartRequired, RestartRequired, _signature
+from dd_device import (DDDeviceController, DeviceError, EnableRestartRequired, InstallationRestartRequired,
+                       RestartRequired, _signature)
 
 MUTEX = r"Global\YanziHelper.DDHID63340.Lifecycle.v1"
 APP_MUTEX = r"Global\YanziHelper.Application.v1"
 INSTALL_APPROVAL_ENV = "YANZI_DD_INSTALL_APPROVAL"
-TERMINAL_ERROR_TYPES = {"restart_required": RestartRequired, "install_restart_required": InstallationRestartRequired}
+TERMINAL_ERROR_TYPES = {"restart_required": RestartRequired, "enable_restart_required": EnableRestartRequired,
+                        "install_restart_required": InstallationRestartRequired}
 
 
 class StopRequestError(DeviceError):
@@ -148,10 +150,12 @@ def run_guardian(parent_pid, parent_birth, folder, report_path, driver_folder=No
                     state_written = True
         return state_written
 
-    def stop(startup_error=""):
+    def stop(startup_error=None):
         nonlocal owns_device
         owns_device = False
-        context = {"startup_error": startup_error} if startup_error else {}
+        context = {"startup_error": str(startup_error)} if startup_error else {}
+        if isinstance(startup_error, EnableRestartRequired):
+            context["startup_phase"] = "enable_restart_required"
         report("stopping", **context)
         try:
             snapshot = controller.stop()
@@ -165,7 +169,7 @@ def run_guardian(parent_pid, parent_birth, folder, report_path, driver_folder=No
             report(phase, **details)
             return False
         if startup_error:
-            report("failed", error=startup_error, cleanup_ok=True, snapshot=snapshot)
+            report("failed", error=str(startup_error), cleanup_ok=True, snapshot=snapshot, **context)
         else:
             report("stopped", snapshot=snapshot)
         return True
@@ -227,10 +231,13 @@ def run_guardian(parent_pid, parent_birth, folder, report_path, driver_folder=No
         snapshot = controller.preflight()
         if cancelled():
             return finish_cancel()
-        # Read-only preflight can reject the start without another PnP action.
-        owns_device = True
+        # A failed read-only recheck must not disable a device this session never took over.
+        reuse_running = controller.can_resume_running(snapshot)
+        if not reuse_running:
+            owns_device = True
         snapshot = controller.start(snapshot)
-        if not report("ready", snapshot=snapshot):
+        owns_device = True
+        if not report("ready", snapshot=snapshot, reused_running_device=reuse_running):
             raise DeviceError("无法向助手报告 DD 启动状态，监护进程将停用设备。")
         while not cancelled():
             time.sleep(.1)
@@ -240,11 +247,13 @@ def run_guardian(parent_pid, parent_birth, folder, report_path, driver_folder=No
         if owns_device:
             # Keep the terminal cleanup result (especially restart_required)
             # instead of replacing it with the original startup failure.
-            stop(startup_error=error)
+            stop(startup_error=exc)
         else:
             phase = "restart_required" if isinstance(exc, RestartRequired) else "failed"
+            if isinstance(exc, EnableRestartRequired):
+                phase = "enable_restart_required"
             details = {"snapshot": exc.snapshot} if isinstance(exc, RestartRequired) and exc.snapshot is not None else {}
-            report(phase, error=error, cleanup_ok=phase != "restart_required", **details)
+            report(phase, error=error, cleanup_ok=phase == "failed", **details)
         return 1
     finally:
         if mutex:
@@ -355,9 +364,15 @@ class DDDriverSession:
                 return state
             self.error = state.get("error") or "DD 监护进程未能启动。"
             self.error_type = TERMINAL_ERROR_TYPES.get(str(phase), DeviceError)
-            if self.error_type is RestartRequired:
-                raise RestartRequired(self.error, snapshot=state.get("snapshot"))
-            raise self.error_type(self.error)
+            # Startup and subsequent cleanup can fail for different reasons.
+            # Keep the cleanup outcome for close(), and show both to the caller.
+            message = state.get("startup_error") or self.error
+            if message != self.error:
+                message += f"\n退出清理：{self.error}"
+            startup_type = TERMINAL_ERROR_TYPES.get(state.get("startup_phase"), self.error_type)
+            if issubclass(startup_type, RestartRequired):
+                raise startup_type(message, snapshot=state.get("snapshot"))
+            raise startup_type(message)
         if phase in ("confirm_install", "installing"):
             self.start_deadline = time.monotonic() + self.start_timeout
         elif phase not in ("ready", "stopping") and time.monotonic() >= self.start_deadline:

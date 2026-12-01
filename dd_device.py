@@ -16,7 +16,9 @@ SERVICE = "ddhid63340"
 HARDWARE_ID = r"ddhid63340\HID_DEVICE"
 HID_CLASS = "{745a17a0-74d3-11d0-b6fe-00a0c90f57da}"
 SERVICE_STOPPED, SERVICE_RUNNING = 1, 4
-DN_STARTED, CM_PROB_NEED_RESTART, CM_PROB_DISABLED = 0x8, 14, 22
+DN_STARTED, DN_NEED_RESTART, DN_HAS_PROBLEM = 0x8, 0x100, 0x400
+DN_QUERY_REMOVE_PENDING, DN_QUERY_REMOVE_ACTIVE, DN_WILL_BE_REMOVED = 0x10000, 0x20000, 0x40000
+CM_PROB_NEED_RESTART, CM_PROB_DISABLED = 14, 22
 # cfgmgr32.h reserves 0x1 and 0x2 for disabling without asking the driver.
 CM_DISABLE_UI_NOT_OK, CM_DISABLE_PERSIST = 0x4, 0x8
 
@@ -26,11 +28,15 @@ class DeviceError(DDError):
 
 
 class RestartRequired(DeviceError):
-    """The persistent disable was accepted, but the driver remains loaded."""
+    """Windows requires a restart to complete a device state change."""
 
     def __init__(self, message="", *, snapshot=None):
         super().__init__(message)
         self.snapshot = snapshot
+
+
+class EnableRestartRequired(RestartRequired):
+    """Windows explicitly requires a restart before the device can be used."""
 
 
 class InstallationRestartRequired(DeviceError):
@@ -153,7 +159,7 @@ class WindowsDDDevice:
         except subprocess.TimeoutExpired as exc:
             raise DeviceError(f"DD 设备设置超时（PnPUtil，{instance}），尚未确认设备状态。") from exc
         if result.returncode == 3010:
-            raise DeviceError("Windows 已保存 DD 启用设置，需要重启才能完成。")
+            raise EnableRestartRequired(f"Windows 已保存 {instance} 的 DD 启用设置，需要重启才能完成（PnPUtil=3010）。")
         if result.returncode:
             detail = result.stdout.decode("mbcs", errors="replace").strip()
             raise DeviceError(f"DD 设备设置失败（PnPUtil={result.returncode}）：{detail}")
@@ -169,14 +175,16 @@ class DDDeviceController:
         self.backend = backend if backend is not None else WindowsDDDevice()
         self.timeout = timeout
 
-    def _wait(self, predicate, message):
+    def _wait_until_ready(self):
         deadline = time.monotonic() + self.timeout
         while True:
             snapshot = self.backend.snapshot()
-            if predicate(snapshot):
+            devices = snapshot["devices"]
+            self._check_restart_problem(snapshot)
+            if snapshot["service_state"] == SERVICE_RUNNING and devices and all(self._ready(d) for d in devices):
                 return snapshot
             if time.monotonic() >= deadline:
-                raise DeviceError(f"{message}；当前状态：{snapshot}。可能需要重启系统。")
+                raise DeviceError(f"DD 设备尚未启动；当前状态：{snapshot}。可能需要重启系统。")
             time.sleep(.1)
 
     @staticmethod
@@ -184,31 +192,61 @@ class DDDeviceController:
         return not device["started"] and device["problem"] == CM_PROB_DISABLED
 
     @staticmethod
-    def _ready(device):
-        return device["started"] and not device["problem"] and not device.get("configured_disabled", False)
+    def _healthy(device):
+        unavailable = (DN_NEED_RESTART | DN_HAS_PROBLEM | DN_QUERY_REMOVE_PENDING
+                       | DN_QUERY_REMOVE_ACTIVE | DN_WILL_BE_REMOVED)
+        return device["started"] and not device["problem"] and not (device.get("devnode_status", 0) & unavailable)
+
+    @classmethod
+    def _ready(cls, device):
+        return cls._healthy(device) and not device.get("configured_disabled", False)
+
+    @classmethod
+    def can_resume_running(cls, snapshot):
+        devices = snapshot["devices"]
+        return (snapshot["service_state"] == SERVICE_RUNNING
+                and any(d.get("configured_disabled", False) for d in devices)
+                and all(cls._healthy(d) for d in devices))
+
+    @staticmethod
+    def _check_restart_problem(snapshot):
+        if any(d["problem"] == CM_PROB_NEED_RESTART for d in snapshot["devices"]):
+            raise EnableRestartRequired("Windows 设备问题代码 14，重启后才能启用 DD。", snapshot=snapshot)
+        if any(d.get("devnode_status", 0) & DN_NEED_RESTART for d in snapshot["devices"]):
+            raise EnableRestartRequired("Windows 设备状态要求重新启动，重启后才能启用 DD。", snapshot=snapshot)
+
+    @staticmethod
+    def _instance_disable_marks(snapshot):
+        return {(d["instance"].casefold(), d.get("configured_disabled", False)) for d in snapshot["devices"]}
 
     def preflight(self):
         snapshot = self.backend.snapshot()
         if not snapshot["devices"]:
             raise DeviceError("未找到 ddhid63340 虚拟设备，请先安装匹配的 DD HID 63340 驱动。")
+        self._check_restart_problem(snapshot)
         devices = snapshot["devices"]
-        marked_disabled = [d for d in devices if d.get("configured_disabled", False)]
-        if snapshot["service_state"] != SERVICE_STOPPED and (
-                len(marked_disabled) == len(devices)
-                or any(d["started"] or d["problem"] == CM_PROB_NEED_RESTART for d in marked_disabled)):
+        marked = [d for d in devices if d.get("configured_disabled", False)]
+        pending_disable = len(marked) == len(devices) or any(d["started"] for d in marked)
+        if snapshot["service_state"] != SERVICE_STOPPED and pending_disable and not self.can_resume_running(snapshot):
             raise RestartRequired("Windows 仍显示 DD 停用待完成。请重启电脑后重新启用助手。",
                                   snapshot=snapshot)
-        if any(d["problem"] == CM_PROB_NEED_RESTART for d in devices):
-            raise DeviceError("Windows 设备状态显示 DD 需要重启。请重启电脑后重新启用助手。")
         return snapshot
 
     def start(self, snapshot=None):
         snapshot = self.preflight() if snapshot is None else snapshot
+        if self.can_resume_running(snapshot):
+            # The configuration applies to a later boot. This session can use a
+            # verified running node without asking PnP to enable it again.
+            current = self.backend.snapshot()
+            self._check_restart_problem(current)
+            if (not self.can_resume_running(current)
+                    or self._instance_disable_marks(current) != self._instance_disable_marks(snapshot)):
+                raise DeviceError(f"复核时 DD 设备状态发生变化，未复用本次运行的设备。当前状态：{current}")
+            return current
         for device in snapshot["devices"]:
             if snapshot["service_state"] != SERVICE_RUNNING or not self._ready(device):
                 self.backend.enable(device["instance"])
-        return self._wait(lambda s: s["service_state"] == SERVICE_RUNNING and bool(s["devices"])
-                          and all(self._ready(d) for d in s["devices"]), "DD 设备尚未启动")
+        return self._wait_until_ready()
 
     def stop(self):
         errors = []
@@ -227,6 +265,9 @@ class DDDeviceController:
                 return snapshot
             if errors or time.monotonic() >= deadline:
                 if devices and all(d.get("configured_disabled", False) for d in devices):
+                    if self.can_resume_running(snapshot):
+                        raise RestartRequired("DD 仍在运行，设备已保留禁用标记。再次使用妍姿助手可以直接打开；"
+                                              "如需让驱动完全停止，请重启电脑后复核。")
                     raise RestartRequired("DD 设备已标记为禁用，Windows 尚未确认驱动停止。请重启电脑完成停用并复核。")
                 if errors:
                     raise DeviceError("Windows 未完成 DD 设备停用：" + "；".join(errors))
