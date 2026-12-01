@@ -35,7 +35,7 @@ if (-not $PythonExe -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf))
 }
 $PythonExe = (Resolve-Path -LiteralPath $PythonExe).ProviderPath
 
-$requiredResources = @('ddhid.63340.dll', 'start.wav', 'stop.wav', 'assets/yunshang.png', 'assets/feitian.png', 'assets/brand.png', 'assets/keybinding-guide.png')
+$requiredResources = @('ddhid.63340.dll', 'start.wav', 'stop.wav', 'assets/yunshang.png', 'assets/feitian.png', 'assets/brand.png', 'assets/keybinding-guide.png', 'assets/app-icon.ico')
 $missingResources = @($requiredResources | Where-Object {
     -not (Test-Path -LiteralPath (Join-Path $projectDirectory $_) -PathType Leaf)
 })

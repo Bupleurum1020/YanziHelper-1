@@ -4,12 +4,16 @@ import math
 import sys
 import time
 import tkinter as tk
+from dataclasses import dataclass, field
 from tkinter import font as tkfont, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from app_config import CW_FIELDS, FEITIAN_GROUPS, KEY_FIELDS, SKILLS, TARGET_MODES, key_label, key_options, target_slots
+from app_config import (CW_FIELDS, FEITIAN_GROUPS, KEY_FIELDS, SKILLS, TARGET_MODES,
+                        YUN_FLOW_IDS, YUN_FLOW_LABELS, enabled_yun_flows, key_label, key_options,
+                        yun_flow_settings, yun_target_slots)
 from desktop_art import Backdrops, rounded_fill
+from switch_style import switch_style
 
 
 PAGES = {"yunchang": "妍姿助手", "feitian": "飞天助手", "advanced": "高级设置"}
@@ -23,12 +27,30 @@ SHIMMER_COLORS = {
 }
 INK, MUTED = "#242637", "#545666"
 TITLE_INK = {"yunchang": "#45273c", "feitian": "#372849"}
+DIVIDERS = {"yunchang": "#dfd3da", "feitian": "#dad4e4"}
+FLOW_TARGETS = {**TARGET_MODES, "none": "沿用目标"}
 DEFAULT_SIZE = (1160, 716)
 MIN_CONTENT = (930, 674)
 FONT = "Microsoft YaHei UI"
 PAGE_TITLE, SECTION_TITLE, BODY, COLUMN_LABEL, CAPTION = 23, 18, 14, 13, 12
 CARD_PAD = 18
 FIELD_HEIGHT = 30
+
+
+@dataclass
+class PageLayout:
+    page: str
+    school: str
+    backdrop: ImageTk.PhotoImage
+    portrait_box: tuple
+    tag: str
+    body_backdrop: ImageTk.PhotoImage = None
+    body_bounds: tuple = ()
+    controls: dict = field(default_factory=dict)
+    rail_tiles: dict = field(default_factory=dict)
+    badge_tiles: dict = field(default_factory=dict)
+    wraplength: int = 0
+    slider_width: int = 0
 
 
 def configure_display():
@@ -157,6 +179,16 @@ class DesktopUI:
         self.canvas = tk.Canvas(root, bg="#f2ecf0", highlightthickness=0, bd=0,
                                 width=width, height=height, takefocus=False)
         self.canvas.grid(row=0, column=0, sticky="nsew")
+        # The active body covers the warmed bodies. Switching leaves their
+        # native input controls in place and keeps the sidebar and footer shared.
+        self.bodies = {page: tk.Canvas(self.canvas, highlightthickness=0, bd=0, takefocus=False) for page in PAGES}
+        self.body_images = {page: surface.create_image(0, 0, anchor="nw") for page, surface in self.bodies.items()}
+        self.body_windows = {page: self.canvas.create_window(0, 0, window=surface, anchor="nw", state="hidden")
+                             for page, surface in self.bodies.items()}
+        self.body_placements = {}
+        self.mounted_bodies = {}
+        for surface in self.bodies.values():
+            surface.bind("<MouseWheel>", self._wheel)
         self.vertical = ttk.Scrollbar(root, orient="vertical", command=self.canvas.yview)
         self.horizontal = ttk.Scrollbar(root, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(xscrollcommand=self.horizontal.set, yscrollcommand=self.vertical.set)
@@ -174,32 +206,54 @@ class DesktopUI:
                                                  master=self.canvas)
         self.widgets = {}
         self.windows = {}
+        self.control_surfaces = {}
         self.control_names = {}
         self.visible = set()
         self.tab_order = []
         self.pending_draw = None
+        self.pending_warm = None
+        self.pending_overlay = None
+        self.pending_focus = None
         self.last_layout = None
-        self.save_shimmer = EdgeShimmer(self.canvas, width=self.px(4), segment=self.px(8), track_color="#8d4c68")
+        self.layouts = {}
+        self.layout_size = None
+        self.displayed_layout = None
+        self.building = None
         self.save_dirty = False
         self.save_bounds = None
+        self.pending_save_glow = None
         self.background = self.canvas.create_image(0, 0, anchor="nw")
+        self.save_shimmer = EdgeShimmer(self.canvas, width=self.px(4), segment=self.px(8))
+        self.canvas.bind("<Unmap>", lambda event: self._pause_save_shimmer())
         self.style = ttk.Style(root)
         self.style.theme_use("clam")
         self.button_frames = {}
         self.rail_frames = {}
-        self.rail_signatures = {}
+        self.rail_source = {}
+        self.rail_tiles = {}
+        self.shell_backdrops = {}
         self.form_frames = {}
         self.slider_frames = {}
         self.slider_stamp = None
         self.palette_school = None
+        self.prepared_themes = set()
+        self.switch_styles = {}
+        for school, (accent, soft, paper, _, _) in PALETTES.items():
+            self.switch_styles[school] = switch_style(
+                self.canvas, accent=accent, soft=soft, background=paper,
+                foreground=INK, scale=self.scale, font=self.font(BODY))
+        self.edited_flow = "whack"
+        self.settings_locked = False
         self._build_controls()
         self.select("advanced" if app.cfg["advanced_open"] == "1" else self.school)
         self.canvas.bind("<Configure>", self._queue_draw)
+        self.canvas.bind("<Map>", self._queue_draw)
         self.canvas.bind("<Destroy>", self._on_destroy)
         root.bind("<Tab>", self._tab)
         root.bind("<Shift-Tab>", lambda event: self._tab(event, -1))
         if root.tk.call("tk", "windowingsystem") == "x11":
             root.bind("<ISO_Left_Tab>", lambda event: self._tab(event, -1))
+        root.update_idletasks()
 
     def px(self, logical):
         return round(logical * self.scale)
@@ -209,6 +263,7 @@ class DesktopUI:
 
     def _build_controls(self):
         app, canvas = self.app, self.canvas
+        yun, ft, advanced = (self.bodies[name] for name in PAGES)
         for school, name in PAGES.items():
             self.widgets[school] = ttk.Button(canvas, text=name, command=lambda s=school: app.select_school(s))
         self.widgets["overlay_settings"] = ttk.Button(canvas, text="悬浮窗设置  ›", command=self._open_overlay_settings)
@@ -217,7 +272,7 @@ class DesktopUI:
             bd=0, highlightthickness=0, padx=self.px(7))
         hints = {
             "capture_help": "双击键位框后按键录入。按 Esc 取消，按退格或 Delete 清空。也可以打开下拉列表选择。",
-            "wanqing_help": "助手上一招发出翔舞时，紧接的那次风袖和回雪沿用当前目标。\n如需风袖留在翔舞的目标，请在回雪前选「助手不选人」。",
+            "wanqing_help": "助手上一招发出翔舞时，紧接的那次风袖和回雪沿用当前目标。\n如需风袖留在翔舞的目标，请在回雪前选「沿用目标」。",
             "timing_help": "如果2段回雪卡不准，请调节这里的各项时间延迟",
             "keybinding_help": "快捷键设置方式",
             "target_low_key_help": "快捷键设置-剑心插件集-选择最低血量队友",
@@ -225,10 +280,17 @@ class DesktopUI:
             "burst_help": "使用手动爆发时，见圣蝎和碧蝶后分别确认。使用游戏内爆发宏时，见碧蝶后按通用确认键。",
             "ft_timing_help": "刷血间隔用于常态发键，爆发间隔用于手动爆发。",
             "overlay_opacity_help": "不透明度范围为 30% 至 100%，调整时即时应用。",
-            "overlay_toggle_help": "在游戏中按这个键切换自动或手动选人。留空时不设切换键。",
+            "overlay_toggle_help": "在游戏中按这个键切换。妍姿助手在启用的流程间轮换，飞天助手在自动目标与手动目标间切换。留空时不设切换键。",
         }
+        hints["ft_capture_help"] = hints["advanced_capture_help"] = hints["capture_help"]
         for key, hint in hints.items():
-            badge = tk.Canvas(canvas, highlightthickness=0, bd=0, takefocus=True, cursor="question_arrow")
+            if key.startswith(("burst_", "ft_")):
+                owner = ft
+            elif key.startswith(("advanced_", "overlay_")):
+                owner = advanced
+            else:
+                owner = yun
+            badge = tk.Canvas(owner, highlightthickness=0, bd=0, takefocus=True, cursor="question_arrow")
             self.widgets[key] = badge
             for event in ("<Enter>", "<FocusIn>"):
                 badge.bind(event, lambda e, text=hint, image=key == "keybinding_help":
@@ -241,44 +303,58 @@ class DesktopUI:
         fields = [*KEY_FIELDS, *(key for group in FEITIAN_GROUPS for key, _, _ in group),
                   *(key for key, _ in CW_FIELDS), "ft_plant", "ft_macro_key"]
         for key in fields:
-            cb = ttk.Combobox(canvas, values=[key_label(option) for option in key_options(key)],
+            if key in ("toggle", "ft_toggle"):
+                owner = canvas
+            elif key.startswith("ft_"):
+                owner = ft
+            elif key in ("sy_low", "xl_low", "overlay_toggle"):
+                owner = advanced
+            else:
+                owner = yun
+            cb = ttk.Combobox(owner, values=[key_label(option) for option in key_options(key)],
                               state="readonly", font=self.font(BODY))
             cb.set(key_label(app.cfg[key]))
             cb.bind("<<ComboboxSelected>>", lambda event: app.refresh_hotkey_cache())
             self.widgets[key] = app.key_combos[key] = cb
             setattr(app, f"cb_{key}", cb)
             app.all_combos.append(cb)
-        self.widgets["overlay_opacity"] = ttk.Scale(canvas, orient="horizontal", from_=30, to=100,
+        self.widgets["overlay_opacity"] = ttk.Scale(advanced, orient="horizontal", from_=30, to=100,
                                                     variable=app.overlay.opacity, command=app.overlay.set_opacity,
                                                     takefocus=True, style="Overlay.Horizontal.TScale")
         self.widgets["overlay_opacity"].bind("<Button-1>", lambda e: e.widget.focus_set())
         self.opacity_text = tk.StringVar(canvas)
         self._update_opacity_text()
         self.opacity_trace = app.overlay.opacity.trace_add("write", self._update_opacity_text)
-        self.widgets["overlay_opacity_value"] = tk.Label(canvas, textvariable=self.opacity_text,
+        self.widgets["overlay_opacity_value"] = tk.Label(advanced, textvariable=self.opacity_text,
                                                           font=self.font(BODY, True), anchor="w", bd=0)
-        for field, value in zip(("target_before", "target_after"), target_slots(app.cfg)):
-            combo = ttk.Combobox(canvas, state="readonly", values=list(TARGET_MODES.values()), font=self.font(BODY))
-            combo.set(TARGET_MODES.get(value, value))
-            combo.bind("<<ComboboxSelected>>", lambda event: app.refresh_save_reminder())
+        for flow in YUN_FLOW_IDS:
+            self.widgets[f"flow_tab_{flow}"] = ttk.Button(
+                yun, text=YUN_FLOW_LABELS[flow], command=lambda name=flow: self.select_flow(name))
+        self.flow_enabled = tk.BooleanVar(canvas)
+        self.widgets["yun_flow_enabled"] = ttk.Checkbutton(
+            yun, text="启用此流程", variable=self.flow_enabled, command=self._toggle_flow,
+            style=self.switch_styles["yunchang"])
+        for field in ("target_before", "target_after"):
+            combo = ttk.Combobox(yun, state="readonly", values=list(FLOW_TARGETS.values()), font=self.font(BODY))
+            combo.bind("<<ComboboxSelected>>", self._change_flow_target)
             self.widgets[field] = combo
-            app.all_combos.append(combo)
+        self.apply_yun_flow_settings(app.cfg)
         self.entry_values = {}
         for key in ("delay_ms", "loop_interval_s", "target_delay_ms", "ft_loop_ms", "ft_burst_ms"):
             self.entry_values[key] = tk.StringVar(canvas, value=app.cfg[key])
-            entry = ttk.Entry(canvas, font=self.font(BODY), textvariable=self.entry_values[key])
+            entry = ttk.Entry(ft if key.startswith("ft_") else yun, font=self.font(BODY), textvariable=self.entry_values[key])
             self.widgets[key] = app.entries[key] = entry
             app.all_entries.append(entry)
         # Keep the BooleanVars on the controller so imported profiles use the same controls.
         app.use_game_macro = tk.BooleanVar(canvas, app.cfg["ft_use_macro"] == "1")
         app.wanqing = tk.BooleanVar(canvas, app.cfg["wanqing"] == "1")
         app.foreground_guard_enabled = tk.BooleanVar(canvas, app.cfg["foreground_guard"] == "1")
-        for field, label, var, command in (
-                ("wanqing", "适配晚晴", app.wanqing, None),
-                ("ft_use_macro", "使用游戏内爆发宏", app.use_game_macro, app.update_macro_fields),
-                ("foreground_guard", "前台保护", app.foreground_guard_enabled, None)):
-            check = tk.Checkbutton(canvas, text=label, variable=var, command=command,
-                                   font=self.font(BODY), anchor="w", padx=3, bd=0, highlightthickness=1)
+        for field, owner, label, var, command, school in (
+                ("wanqing", yun, "适配晚晴", app.wanqing, None, "yunchang"),
+                ("ft_use_macro", ft, "使用游戏内爆发宏", app.use_game_macro, app.update_macro_fields, "feitian"),
+                ("foreground_guard", canvas, "前台保护", app.foreground_guard_enabled, None, self.school)):
+            check = ttk.Checkbutton(owner, text=label, variable=var, command=command,
+                                    style=self.switch_styles[school])
             self.widgets[field] = check
             app.config_buttons.append(check)
         app.foreground_check = self.widgets["foreground_guard"]
@@ -291,88 +367,148 @@ class DesktopUI:
             app.config_buttons.append(btn)
         app.update_macro_fields()
         for key, widget in self.widgets.items():
-            self.windows[key] = canvas.create_window(0, 0, window=widget, anchor="w", state="hidden")
+            owner = self.control_surfaces[key] = widget.master
+            self.windows[key] = owner.create_window(0, 0, window=widget, anchor="w", state="hidden")
             self.control_names[widget] = key
             widget.bind("<FocusIn>", self._reveal_focus, add="+")
 
     def select(self, page):
         self.hide_hint()
+        self._pause_save_shimmer()
         self.page = page
         if page != "advanced":
             self.school = page
-        palette_changed = self.palette_school != self.school
-        if palette_changed:
-            self._apply_palette()
-            self.palette_school = self.school
-        for name in PAGES:
-            self.widgets[name].configure(style="Selected.TButton" if name == page else "Nav.TButton")
-        self.last_layout = None
-        if self.canvas.winfo_ismapped():
-            self.draw()
-        elif palette_changed:
-            self.canvas.update_idletasks()
+        self._cancel_warm()
+        self._queue_draw()
+
+    def select_flow(self, flow):
+        if flow != self.edited_flow:
+            self._store_flow_targets()
+            self.edited_flow = flow
+            self._update_flow_controls()
+
+    def _store_flow_targets(self):
+        if self.edited_flow == "manual":
+            return
+        labels = {label: mode for mode, label in FLOW_TARGETS.items()}
+        for stage in ("before", "after"):
+            value = self.widgets[f"target_{stage}"].get()
+            if value in labels:
+                self.flow_settings[f"yun_{self.edited_flow}_{stage}"] = labels[value]
+
+    def _change_flow_target(self, event):
+        self._store_flow_targets()
+        self.app.refresh_hotkey_cache()
+
+    def _toggle_flow(self):
+        self._store_flow_targets()
+        field = f"yun_{self.edited_flow}_enabled"
+        if not self.flow_enabled.get() and enabled_yun_flows(self.flow_settings) == (self.edited_flow,):
+            self.flow_enabled.set(True)
+            self.app.status_label.configure(text="● 至少启用一个流程", fg=PALETTES["yunchang"][0])
+            return
+        self.flow_settings[field] = "1" if self.flow_enabled.get() else "0"
+        self._update_flow_controls()
+        self.app.refresh_hotkey_cache()
+
+    def _update_flow_controls(self):
+        selected = self.edited_flow
+        self.flow_enabled.set(self.flow_settings[f"yun_{selected}_enabled"] == "1")
+        for flow in YUN_FLOW_IDS:
+            role = "FlowSelected" if flow == selected else "FlowTab"
+            self._set_style(f"flow_tab_{flow}", f"yunchang.{role}.TButton")
+        for stage, mode in zip(("before", "after"), yun_target_slots(self.flow_settings, selected)):
+            combo = self.widgets[f"target_{stage}"]
+            label = "手动选人" if selected == "manual" and stage == "before" else FLOW_TARGETS.get(mode, mode)
+            combo.set(label)
+            combo.configure(state="disabled" if self.settings_locked or selected == "manual" else "readonly")
+
+    def collect_yun_flow_settings(self):
+        self._store_flow_targets()
+        return self.flow_settings.copy()
+
+    def apply_yun_flow_settings(self, cfg):
+        self.flow_settings = yun_flow_settings(cfg)
+        self._update_flow_controls()
 
     def _apply_palette(self):
         school = self.school
-        accent, soft, paper, self.rule, dirty = PALETTES[school]
+        accent, _, paper, self.rule, _ = PALETTES[school]
         self.accent = accent
         self.paper = paper
-        self.title_ink = TITLE_INK[school]
-        self.save_shimmer.stop()
         self.save_shimmer.track_color = self.rule
         self.save_shimmer.colors = SHIMMER_COLORS[school]
-        self.divider = "#dfd3da" if school == "yunchang" else "#dad4e4"
+        self._prepare_palette(school)
+        self.app.root.option_add("*TCombobox*Listbox.font", self.font(BODY))
+        self.app.root.option_add("*TCombobox*Listbox.selectBackground", accent)
+        self.widgets["overlay_opacity_value"].configure(bg=paper, fg=accent)
+        self.app.status_label.configure(bg=paper)
+        self._style_save_button(school)
+
+    def _button_roles(self, school):
+        accent, soft, paper, rule, dirty = PALETTES[school]
+        title = TITLE_INK[school]
+        return (
+                ("Nav", paper, title, soft, "w", self.font(15)),
+                ("Selected", soft, accent, soft, "w", self.font(15, True)),
+                ("FlowTab", "#fffdfd", title, soft, "center", self.font(BODY)),
+                ("FlowSelected", soft, accent, soft, "center", self.font(BODY, True)),
+                ("Link", paper, accent, soft, "w", self.font(BODY, True)),
+                ("Action", "#fffdfd", INK, paper, "center", self.font(BODY)),
+                ("Primary", accent, "#ffffff", rule, "center", self.font(BODY, True)),
+                ("Unsaved", dirty, accent, soft, "center", self.font(BODY, True)))
+
+    def _prepare_palette(self, school):
+        if school in self.prepared_themes:
+            return
+        self.prepared_themes.add(school)
+        accent, soft, paper, rule, _ = PALETTES[school]
         st = self.style
         neutral = "#fffdfd"
         edge = "#bdacb9" if school == "yunchang" else "#b9afc5"
         for control in ("TCombobox", "TEntry"):
-            color = neutral
-            st.configure(control, padding=(self.px(2), 0), insertwidth=1, foreground=self.title_ink,
-                         fieldbackground=color, background=paper)
-            st.map(control, fieldbackground=[("disabled", "#ebe8ed"), ("readonly", color)],
+            style = f"{school}.{control}"
+            st.configure(style, padding=(self.px(2), 0), insertwidth=1, foreground=TITLE_INK[school],
+                         fieldbackground=neutral, background=paper)
+            st.map(style, fieldbackground=[("disabled", "#ebe8ed"), ("readonly", neutral)],
                    foreground=[("disabled", "#676371"), ("!disabled", INK)],
-                   bordercolor=[("focus", accent), ("active", self.rule)],
+                   bordercolor=[("focus", accent), ("active", rule)],
                    selectbackground=[("readonly", soft)], selectforeground=[("readonly", INK)])
-        self._form_field("TCombobox", neutral, edge)
-        self._form_field("TEntry", neutral, edge)
-        self._form_field("Capture.TCombobox", soft, accent)
-        st.map("Capture.TCombobox", fieldbackground=[("readonly", soft), ("!disabled", soft)],
+            self._form_field(control, neutral, edge, school=school)
+        self._form_field("Capture.TCombobox", soft, accent, school=school)
+        st.map(f"{school}.Capture.TCombobox", fieldbackground=[("readonly", soft), ("!disabled", soft)],
                bordercolor=[("!disabled", accent)])
-        self.app.root.option_add("*TCombobox*Listbox.font", self.font(BODY))
-        self.app.root.option_add("*TCombobox*Listbox.selectBackground", accent)
-        for name, fill, fg, hover, anchor, font in (
-                ("Nav", paper, self.title_ink, soft, "w", self.font(15)),
-                ("Selected", soft, accent, soft, "w", self.font(15, True)),
-                ("Link", paper, accent, soft, "w", self.font(BODY, True)),
-                ("Action", neutral, INK, paper, "center", self.font(BODY)),
-                ("Primary", accent, "#ffffff", self.rule, "center", self.font(BODY, True)),
-                ("Unsaved", dirty, accent, soft, "center", self.font(BODY, True))):
-            style = name + ".TButton"
-            st.configure(style, background=fill, foreground=fg, font=font, anchor=anchor, width=0,
+        for name, fill, fg, hover, anchor, font in self._button_roles(school):
+            style = f"{school}.{name}.TButton"
+            background = paper if name.startswith("Flow") else fill
+            st.configure(style, background=background, foreground=fg, font=font, anchor=anchor, width=0,
                          padding=(self.px(6 if anchor == "center" else 13), 0), relief="flat",
                          borderwidth=int(anchor == "center"),
                          bordercolor=edge if name == "Action" else fill, lightcolor=fill, darkcolor=fill,
-                         focusthickness=1, focuscolor=self.rule if name != "Primary" else neutral)
+                         focusthickness=1, focuscolor=rule if name != "Primary" else neutral)
             st.map(style, background=[("disabled", "#e5e2e8"), ("pressed", hover), ("active", hover)],
                    foreground=[("disabled", "#6a6570")])
-            self._rounded_button(name, fill, hover, edge if name == "Action" else None)
-        self.widgets["overlay_settings"].configure(style="Link.TButton")
-        for name in ("ft_use_macro", "wanqing", "foreground_guard"):
-            self.widgets[name].configure(bg=paper, fg=INK, activebackground=soft, activeforeground=INK,
-                                         selectcolor=neutral, disabledforeground="#777180",
-                                         highlightbackground=paper, highlightcolor=accent)
-        self.widgets["overlay_opacity_value"].configure(bg=paper, fg=accent)
-        self._style_opacity_slider()
-        self.app.status_label.configure(bg=paper)
+            self._rounded_button(name, fill, hover, edge if name == "Action" else None, school=school)
+        self._style_opacity_slider(school=school)
+        for name in (*PAGES, "overlay_settings"):
+            self._prepare_rail_button(name, school)
 
     def lock_navigation(self, locked):
+        self._store_flow_targets()
+        self.settings_locked = locked
+        self._update_flow_controls()
+        self.widgets["yun_flow_enabled"].configure(state="disabled" if locked else "normal")
+        if locked:
+            self._cancel_warm()
+        else:
+            self._schedule_warm()
         for name in PAGES:
             self.widgets[name].configure(state="disabled" if locked and name not in (self.school, "advanced") else "normal")
 
-    def _rounded_button(self, role, fill, hover, outline):
-        name = f"{self.school}.{role}.border"
+    def _rounded_button(self, role, fill, hover, outline, *, school):
+        name = f"{school}.{role}.border"
         if name not in self.button_frames:
-            radius = self.px(10 if role in ("Nav", "Selected", "Link") else 6)
+            radius = self.px(9 if role in ("Nav", "Selected", "Link", "FlowTab", "FlowSelected") else 6)
             size = (2 * radius + 3,) * 2
             frames = [ImageTk.PhotoImage(rounded_fill(size, radius, color, outline), master=self.canvas)
                       for color in (fill, hover, "#e5e2e8")]
@@ -380,22 +516,23 @@ class DesktopUI:
             self.style.element_create(name, "image", frames[0], ("disabled", frames[2]), ("active", frames[1]),
                                       border=(radius, self.px(4), radius, self.px(4)), sticky="nsew")
         children = self.style.layout("TButton")[0][1]["children"]
-        self.style.layout(role + ".TButton", [(name, {"sticky": "nsew", "children": children})])
+        self.style.layout(f"{school}.{role}.TButton", [(name, {"sticky": "nsew", "children": children})])
 
-    def _form_field(self, style_name, fill, outline):
+    def _form_field(self, style_name, fill, outline, *, school):
         combo = style_name.endswith("TCombobox")
         control = "Combobox" if combo else "Entry"
-        prefix = f"{self.school}.{style_name}"
+        prefix = f"{school}.{style_name}"
+        accent, title_ink = PALETTES[school][0], TITLE_INK[school]
         field, arrow = prefix + ".field", prefix + ".downarrow"
         p = self.px
         if field not in self.form_frames:
             size = (p(17), p(17))
             plates = [ImageTk.PhotoImage(rounded_fill(size, p(6), color, stroke), master=self.canvas)
-                      for color, stroke in ((fill, outline), (fill, self.accent), ("#ebe8ed", "#c8c1ca"))]
+                      for color, stroke in ((fill, outline), (fill, accent), ("#ebe8ed", "#c8c1ca"))]
             self.style.element_create(field, "image", plates[0], ("disabled", plates[2]), ("focus", plates[1]),
                                       border=(p(5), p(3), p(5), p(3)), sticky="nsew")
             if combo:
-                for stroke in (self.title_ink, "#777180"):
+                for stroke in (title_ink, "#777180"):
                     chevron = Image.new("RGBA", (p(18), p(10)))
                     ImageDraw.Draw(chevron).line(((p(4), p(3)), (p(8), p(7)), (p(12), p(3))),
                                                  fill=stroke, width=max(1, p(1.5)), joint="curve")
@@ -406,31 +543,47 @@ class DesktopUI:
             (control + ".textarea", {"sticky": "nsew"})]})]
         if combo:
             contents.insert(0, (arrow, {"side": "right", "sticky": "ns"}))
-        self.style.layout(style_name, [(field, {"sticky": "nsew", "children": contents})])
+        self.style.layout(prefix, [(field, {"sticky": "nsew", "children": contents})])
 
     def _rail_button(self, name, x, y, width, height, role):
         self.control(name, x, y, width, height)
-        bounds = self.canvas.bbox(self.windows[name])
-        stamp = self.art.scene_key, bounds, role
+        school, bounds = self.building.school, self._control_box(name)
+        key = school, bounds, role
+        if key not in self.rail_tiles:
+            _, soft, paper, _, dirty = PALETTES[school]
+            underlay = self.build_composite.crop(bounds).convert("RGBA")
+            frames = []
+            for color in (soft if role == "Selected" else paper, dirty, "#e5e2e8"):
+                surface = underlay.copy()
+                surface.alpha_composite(rounded_fill(surface.size, self.px(9), color, "#fffafa"))
+                frames.append(ImageTk.PhotoImage(surface, master=self.canvas))
+            self.rail_tiles[key] = frames
+        self.building.rail_tiles[name] = role, self.rail_tiles[key]
+
+    def _prepare_rail_button(self, name, school):
+        element = name + ".rail.border"
+        style = self.style
         if name not in self.rail_frames:
             frames = [tk.PhotoImage(master=self.canvas, width=1, height=1) for _ in range(3)]
             self.rail_frames[name] = frames
-            element = name + ".rail.border"
-            style = self.style
             style.element_create(element, "image", frames[0], ("disabled", frames[2]), ("active", frames[1]),
                                  border=(self.px(9), self.px(4), self.px(9), self.px(4)), sticky="nsew")
-            children = style.layout("TButton")[0][1]["children"]
-            for variant in ("Nav", "Selected", "Link"):
-                style.layout(f"{name}.{variant}.TButton", [(element, {"sticky": "nsew", "children": children})])
-        if self.rail_signatures.get(name) != stamp:
-            _, soft, paper, _, dirty = PALETTES[self.school]
-            underlay = self.composite.crop(bounds).convert("RGBA")
-            for target, color in zip(self.rail_frames[name], (soft if role == "Selected" else paper, dirty, "#e5e2e8")):
-                surface = underlay.copy()
-                surface.alpha_composite(rounded_fill(surface.size, self.px(9), color, "#fffafa"))
-                self._copy_to_photo(target, surface)
-            self.rail_signatures[name] = stamp
-        self.widgets[name].configure(style=f"{name}.{role}.TButton")
+        children = style.layout("TButton")[0][1]["children"]
+        for variant in ("Nav", "Selected", "Link"):
+            style.layout(f"{name}.{school}.{variant}.TButton", [(element, {"sticky": "nsew", "children": children})])
+
+    def _apply_rail_button(self, name, role, tiles):
+        if self.rail_source.get(name) is not tiles:
+            for target, source in zip(self.rail_frames[name], tiles):
+                target.configure(width=source.width(), height=source.height())
+                target.tk.call(str(target), "copy", str(source))
+            self.rail_source[name] = tiles
+        self._set_style(name, f"{name}.{self.school}.{role}.TButton")
+
+    def _set_style(self, name, style):
+        widget = self.widgets[name]
+        if str(widget.cget("style")) != style:
+            widget.configure(style=style)
 
     def _copy_to_photo(self, target, tile):
         photo = ImageTk.PhotoImage(tile, master=self.canvas)
@@ -441,21 +594,23 @@ class DesktopUI:
     def _update_opacity_text(self, *args):
         self.opacity_text.set(f"{self.app.overlay.opacity.get()}%")
         if "overlay_opacity" in self.visible:
-            x1, _, x2, _ = self.canvas.bbox(self.windows["overlay_opacity"])
+            x1, _, x2, _ = self.control_bbox("overlay_opacity")
             self._draw_slider_track(x2 - x1)
 
-    def _style_opacity_slider(self):
-        prefix = f"{self.school}.opacity"
-        if self.school not in self.slider_frames:
+    def _style_opacity_slider(self, *, school):
+        prefix = f"{school}.opacity"
+        accent, _, paper, _, _ = PALETTES[school]
+        if school not in self.slider_frames:
             size = (self.px(18),) * 2
             track = tk.PhotoImage(master=self.canvas, width=1, height=self.px(28))
-            normal = ImageTk.PhotoImage(rounded_fill(size, size[0] // 2, self.paper, self.accent), master=self.canvas)
-            focus = ImageTk.PhotoImage(rounded_fill(size, size[0] // 2, self.accent, "white"), master=self.canvas)
-            self.slider_frames[self.school] = track, normal, focus
+            normal = ImageTk.PhotoImage(rounded_fill(size, size[0] // 2, paper, accent), master=self.canvas)
+            focus = ImageTk.PhotoImage(rounded_fill(size, size[0] // 2, accent, "white"), master=self.canvas)
+            self.slider_frames[school] = track, normal, focus
             self.style.element_create(prefix + ".trough", "image", track, sticky="nsew")
             self.style.element_create(prefix + ".slider", "image", normal, ("focus", focus))
-        self.style.configure("Overlay.Horizontal.TScale", background=self.paper)
-        self.style.layout("Overlay.Horizontal.TScale", [(prefix + ".trough", {"sticky": "nsew", "children": [
+        style = f"{school}.Horizontal.TScale"
+        self.style.configure(style, background=paper)
+        self.style.layout(style, [(prefix + ".trough", {"sticky": "nsew", "children": [
             (prefix + ".slider", {"side": "left", "sticky": ""})]})])
 
     def _draw_slider_track(self, width):
@@ -480,14 +635,21 @@ class DesktopUI:
         if self.page != "advanced":
             self.app.select_school("advanced")
         if self.page == "advanced":
-            self._focus("overlay_opacity")
+            if self.displayed_layout and self.displayed_layout.page == "advanced":
+                self._focus("overlay_opacity")
+            else:
+                self.pending_focus = "overlay_opacity"
 
     def _queue_draw(self, event=None):
         if self.pending_draw is None:
             self.pending_draw = self.canvas.after_idle(self.draw)
 
     def _on_destroy(self, event):
-        self.save_shimmer.stop()
+        self._pause_save_shimmer()
+        self._cancel_warm()
+        if self.pending_overlay is not None:
+            self.canvas.after_cancel(self.pending_overlay)
+            self.pending_overlay = None
         self.app.overlay.opacity.trace_remove("write", self.opacity_trace)
         if self.pending_draw is not None:
             self.canvas.after_cancel(self.pending_draw)
@@ -521,7 +683,7 @@ class DesktopUI:
         canvas = self.canvas
         if not self.last_layout or name not in self.visible:
             return
-        x1, y1, x2, y2 = canvas.bbox(self.windows[name])
+        x1, y1, x2, y2 = self.control_bbox(name)
         for start, end, available, view, total, move in (
                 (x1, x2, canvas.winfo_width(), canvas.canvasx(0), self.last_layout[1], canvas.xview_moveto),
                 (y1, y2, canvas.winfo_height(), canvas.canvasy(0), self.last_layout[2], canvas.yview_moveto)):
@@ -530,37 +692,65 @@ class DesktopUI:
             elif end > view + available:
                 move(min(1, (end + 4 - available) / total))
 
+    def control_bbox(self, name):
+        owner = self.control_surfaces[name]
+        bounds = owner.bbox(self.windows[name])
+        if owner == self.canvas:
+            return bounds
+        ox, oy, _, _ = self.displayed_layout.body_bounds
+        x1, y1, x2, y2 = bounds
+        return x1 + ox, y1 + oy, x2 + ox, y2 + oy
+
     def text(self, x, y, value, size=BODY, *, bold=False, color=None, anchor="w"):
-        return self.canvas.create_text(self.px(x), self.px(y), text=value, fill=color or self.title_ink, anchor=anchor,
-                                       font=self.font(size, bold), tags="ink")
+        return self.ink.create_text(self.ink_x(x), self.ink_y(y), text=value,
+                                    fill=color or TITLE_INK[self.building.school], anchor=anchor,
+                                    font=self.font(size, bold), tags=self.building.tag)
+
+    def ink_x(self, x):
+        return self.px(x) - self.ink_origin[0]
+
+    def ink_y(self, y):
+        return self.px(y) - self.ink_origin[1]
 
     def line(self, x, y, right):
-        self.canvas.create_line(self.px(x), self.px(y), self.px(right), self.px(y),
-                                fill=self.divider, tags="ink")
+        self.ink.create_line(self.ink_x(x), self.ink_y(y), self.ink_x(right), self.ink_y(y),
+                             fill=DIVIDERS[self.building.school], tags=self.building.tag)
 
     def control(self, name, x, y, width, height=FIELD_HEIGHT):
-        item = self.windows[name]
-        self.canvas.coords(item, self.px(x), self.px(y))
-        self.canvas.itemconfigure(item, width=self.px(width), height=self.px(height), state="normal")
-        self.visible.add(name)
-        if name not in ("status", "overlay_opacity_value"):
-            self.tab_order.append(name)
+        self.building.controls[name] = tuple(self.px(n) for n in (x, y, width, height))
         if name.endswith("_help"):
-            self._draw_help_badge(name)
+            self._make_help_badge(name)
+
+    def _switch_control(self, name, x, y):
+        widget = self.widgets[name]
+        width = widget.winfo_reqwidth() / self.scale
+        self.control(name, x, y, width, widget.winfo_reqheight() / self.scale)
+        return x + width
+
+    def _control_box(self, name):
+        x, y, width, height = self.building.controls[name]
+        top = y - height // 2
+        return x, top, x + width, top + height
+
+    def _make_help_badge(self, name):
+        accent, _, paper, _, _ = PALETTES[self.building.school]
+        underlay = self.build_composite.crop(self._control_box(name)).convert("RGBA")
+        frames = []
+        for fill in (paper, accent):
+            patch = underlay.copy()
+            patch.alpha_composite(rounded_fill(patch.size, patch.width // 2, fill, accent))
+            frames.append(ImageTk.PhotoImage(patch, master=self.canvas))
+        self.building.badge_tiles[name] = frames
 
     def _draw_help_badge(self, name):
         if name not in self.visible:
             return
         badge = self.widgets[name]
-        bounds = self.canvas.bbox(self.windows[name])
-        patch = self.composite.crop(bounds).convert("RGBA")
         focused = badge.focus_get() == badge
-        icon = rounded_fill(patch.size, patch.width // 2, self.accent if focused else self.paper, self.accent)
-        patch.alpha_composite(icon)
-        badge.photo = ImageTk.PhotoImage(patch, master=badge)
+        photo = self.displayed_layout.badge_tiles[name][focused]
         badge.delete("all")
-        badge.create_image(0, 0, anchor="nw", image=badge.photo)
-        badge.create_text(patch.width / 2, patch.height / 2, text="?", font=self.font(CAPTION, True),
+        badge.create_image(0, 0, anchor="nw", image=photo)
+        badge.create_text(photo.width() / 2, photo.height() / 2, text="?", font=self.font(CAPTION, True),
                           fill="white" if focused else self.accent)
 
     def draw(self):
@@ -580,12 +770,51 @@ class DesktopUI:
             self.horizontal.grid(row=1, column=0, sticky="ew")
         else:
             self.horizontal.grid_remove()
-        stamp = self.page, width, height
+        key = self.page, self.school
+        stamp = key, width, height
         if stamp == self.last_layout:
+            self._schedule_save_shimmer()
+            self._schedule_warm()
             return
         self.hide_hint()
+        self._pause_save_shimmer()
+        size = self.scale, width, height
+        new_size = size != self.layout_size
+        if new_size:
+            self._cancel_warm()
+            self.art.clear_scenes()
+            self.rail_source.clear()
+            self.rail_tiles.clear()
+            self.shell_backdrops.clear()
+            old_layouts = tuple(self.layouts.values())
+            self.layouts.clear()
+            for page in self.mounted_bodies.keys() - {self.page}:
+                canvas.itemconfigure(self.body_windows[page], state="hidden")
+                self.mounted_bodies.pop(page)
+            self.layout_size = size
+            canvas.configure(scrollregion=(0, 0, width, height))
+        if self.palette_school != self.school:
+            self._apply_palette()
+            self.palette_school = self.school
+        if key not in self.layouts:
+            self.layouts[key] = self._build_layout(key)
+        self._display_layout(self.layouts[key])
         self.last_layout = stamp
-        canvas.configure(scrollregion=(0, 0, width, height))
+        self._schedule_save_shimmer()
+        if new_size:
+            for layout in old_layouts:
+                canvas.delete(layout.tag)
+                self.bodies[layout.page].delete(layout.tag)
+        name, self.pending_focus = self.pending_focus, None
+        if name in self.visible:
+            self._reveal(name)
+            self.widgets[name].focus_set()
+        self._schedule_warm()
+
+    def _build_layout(self, key):
+        canvas = self.canvas
+        page, school = key
+        _, width, height = self.layout_size
         w, h = width / self.scale, height / self.scale
         rail = min(310, max(181, w * .205))
         tabs = [(name, 81 + i * 40, max(33, self.widgets[name].winfo_reqheight() / self.scale))
@@ -595,7 +824,7 @@ class DesktopUI:
         mid = (left + right) / 2
         foot, bottom = h - 60, h - 75
         split = bottom - min(221, max(177, h * .279))
-        if self.page == "feitian":
+        if page == "feitian":
             split -= 13
         top = 77
         # The illustration is strongest in the rail and gutters. Denser input areas
@@ -605,41 +834,192 @@ class DesktopUI:
                     (left, split, mid - 6, bottom, 12, .85),
                     (mid + 6, split, right, bottom, 12, .86),
                     (left, foot, right, h - 10, 12, .92)]
-        if self.page == "advanced":
+        if page == "advanced":
             sections = [sections[0], (left, top, right, top + 139, 12, .87),
                         (left, top + 150, right, top + 286, 12, .87), sections[-1]]
         panels = [(*[self.px(n) for n in box[:5]], box[5]) for box in sections]
-        self.composite = self.art.render(self.school, (width, height), self.px(rail), panels, self.accent,
-                                         navigation_bottom=nav_bottom)
-        self.backdrop = ImageTk.PhotoImage(self.composite, master=canvas)
-        canvas.itemconfigure(self.background, image=self.backdrop)
-        canvas.delete("ink")
-        old, self.visible = self.visible, set()
-        self.tab_order.clear()
+        self.build_composite = self.art.render(school, (width, height), self.px(rail), panels, PALETTES[school][0],
+                                               navigation_bottom=nav_bottom)
+        if school not in self.shell_backdrops:
+            # The body covers all page-specific panels inside this shared image.
+            self.shell_backdrops[school] = ImageTk.PhotoImage(self.build_composite, master=canvas)
+        backdrop = self.shell_backdrops[school]
+        layout = self.building = PageLayout(page, school, backdrop, self.art.portrait_box,
+                                            f"page:{page}:{school}:{self.scale}:{width}:{height}")
+        body = self.bodies[page]
+        layout.body_bounds = tuple(self.px(n) for n in (left, top, right, bottom))
+        layout.body_backdrop = ImageTk.PhotoImage(self.build_composite.crop(layout.body_bounds), master=body)
+        self.ink, self.ink_origin = canvas, (0, 0)
         self._navigation(rail, h, tabs)
         self._header(left, right)
-        if self.page == "advanced":
+        self.ink, self.ink_origin = body, layout.body_bounds[:2]
+        if page == "advanced":
             self._advanced(left, right, top)
         else:
-            self._capture_title(left, top, "快捷键设置")
-            if self.school == "yunchang":
+            self._capture_title(left, top, "快捷键设置", "capture_help" if page == "yunchang" else "ft_capture_help")
+            if school == "yunchang":
                 self._yunchang(left, right, top, split - 12)
             else:
                 self._feitian(left, right, top, split - 12)
             self._settings(left, right, split, bottom)
+        self.ink, self.ink_origin = canvas, (0, 0)
         self._footer(left, right, foot, h)
+        canvas.itemconfigure(layout.tag, state="hidden")
+        body.itemconfigure(layout.tag, state="hidden")
+        self.building = self.build_composite = None
+        return layout
+
+    def _place_body_controls(self, layout):
+        body = self.bodies[layout.page]
+        previous = self.body_placements.get(layout.page, {})
+        ox, oy, _, _ = layout.body_bounds
+        placement = {}
+        for name, (x, y, width, height) in layout.controls.items():
+            if self.control_surfaces[name] != body:
+                continue
+            dimensions = x - ox, y - oy, width, height
+            placement[name] = dimensions
+            if previous.get(name) != dimensions:
+                ix, iy, iw, ih = dimensions
+                body.coords(self.windows[name], ix, iy)
+                body.itemconfigure(self.windows[name], width=iw, height=ih, state="normal")
+            if layout.page != "advanced":
+                self._style_form_control(name, layout.school)
+        self.body_placements[layout.page] = placement
+
+    def _style_form_control(self, name, school):
+        widget = self.widgets[name]
+        widget_class = widget.winfo_class()
+        if widget_class in ("TCombobox", "TEntry"):
+            if not str(widget.cget("style")).endswith("Capture.TCombobox"):
+                self._set_style(name, f"{school}.{widget_class}")
+        elif widget_class == "TCheckbutton":
+            self._set_style(name, self.switch_styles[school])
+        elif name in ("import", "export"):
+            self._set_style(name, f"{school}.Action.TButton")
+        elif name == "overlay_opacity":
+            self._set_style(name, f"{school}.Horizontal.TScale")
+
+    def _mount_body(self, layout):
+        page = layout.page
+        previous = self.mounted_bodies.get(page)
+        if previous is layout:
+            return
+        body = self.bodies[page]
+        self._place_body_controls(layout)
+        if previous is not None:
+            body.itemconfigure(previous.tag, state="hidden")
+            body.dtag(previous.tag, "ink")
+        body.itemconfigure(self.body_images[page], image=layout.body_backdrop)
+        body.addtag_withtag("ink", layout.tag)
+        body.itemconfigure(layout.tag, state="normal")
+        if previous is None or previous.body_bounds != layout.body_bounds:
+            x1, y1, x2, y2 = layout.body_bounds
+            item = self.body_windows[page]
+            self.canvas.coords(item, x1, y1)
+            self.canvas.itemconfigure(item, width=x2 - x1, height=y2 - y1, state="normal")
+        self.mounted_bodies[page] = layout
+
+    def _display_layout(self, layout):
+        canvas = self.canvas
+        previous = self.displayed_layout
+        if previous is not None:
+            canvas.itemconfigure(previous.tag, state="hidden")
+            canvas.dtag(previous.tag, "ink")
+            focused = str(canvas.tk.call("focus"))
+            if previous.page != layout.page and focused.startswith(f"{self.bodies[previous.page]}."):
+                self.widgets[layout.page].focus_set()
+        self.displayed_layout = layout
+        self._mount_body(layout)
+        if previous is None or previous.page != layout.page:
+            tk.Misc.tkraise(self.bodies[layout.page])
+        if previous is None or previous.backdrop is not layout.backdrop:
+            canvas.itemconfigure(self.background, image=layout.backdrop)
+        canvas.addtag_withtag("ink", layout.tag)
+        canvas.itemconfigure(layout.tag, state="normal")
+        self.art.portrait_box = layout.portrait_box
+        old, self.visible = self.visible, set(layout.controls)
+        self.tab_order = [name for name in layout.controls if name not in ("status", "overlay_opacity_value")]
         for name in old - self.visible:
-            canvas.itemconfigure(self.windows[name], state="hidden")
+            if self.control_surfaces[name] == canvas:
+                canvas.itemconfigure(self.windows[name], state="hidden")
+        for name, dimensions in layout.controls.items():
+            root_control = self.control_surfaces[name] == canvas
+            if root_control or layout.page == "advanced":
+                self._style_form_control(name, layout.school)
+            if root_control and (previous is None or previous.controls.get(name) != dimensions):
+                x, y, width, height = dimensions
+                canvas.coords(self.windows[name], x, y)
+                canvas.itemconfigure(self.windows[name], width=width, height=height, state="normal")
+            if name in layout.rail_tiles:
+                self._apply_rail_button(name, *layout.rail_tiles[name])
+            if name in layout.badge_tiles:
+                self._draw_help_badge(name)
+        if previous is None or previous.wraplength != layout.wraplength:
+            self.app.status_label.configure(wraplength=layout.wraplength)
+        x1, y1, x2, y2 = self.control_bbox("save")
+        p = self.px
+        self.save_bounds = x1 - p(3), y1 - p(3), x2 + p(3), y2 + p(3)
+        if layout.slider_width:
+            self._draw_slider_track(layout.slider_width)
+
+    def _cancel_warm(self):
+        if self.pending_warm is not None:
+            self.canvas.after_cancel(self.pending_warm)
+            self.pending_warm = None
+
+    def _schedule_warm(self):
+        if (len(self.layouts) < 4 and self.pending_warm is None and not self.settings_locked
+                and self.canvas.winfo_ismapped()):
+            self.pending_warm = self.canvas.after(65, self._queue_warm)
+
+    def _queue_warm(self):
+        self.pending_warm = self.canvas.after_idle(self._warm_page)
+
+    def request_overlay_warm(self):
+        if self.pending_overlay is None:
+            self.pending_overlay = self.canvas.after(50, self._queue_overlay_warm)
+
+    def _queue_overlay_warm(self):
+        self.pending_overlay = self.canvas.after_idle(self._warm_overlay)
+
+    def _warm_overlay(self):
+        self.pending_overlay = None
+        app = self.app
+        if not (app.closing or app.macro_enabled or app.device_starting or app.stopping
+                or app.pending_enable_config is not None):
+            app.prepare_overlay()
+
+    def _warm_page(self):
+        self.pending_warm = None
+        app = self.app
+        if app.closing or not self.canvas.winfo_ismapped():
+            return
+        if (self.pending_draw is None and not app.macro_enabled and not app.device_starting
+                and not app.stopping and app.pending_enable_config is None and self.help_bubble is None
+                and app.key_capture.box is None):
+            current, other = ("yunchang", "feitian") if self.school == "yunchang" else ("feitian", "yunchang")
+            for key in ((other, other), ("advanced", current), ("advanced", other), (current, current)):
+                if key not in self.layouts:
+                    self._prepare_palette(key[1])
+                    layout = self.layouts[key] = self._build_layout(key)
+                    if layout.page not in self.mounted_bodies:
+                        self.canvas.tk.call("lower", self.bodies[layout.page], self.bodies[self.displayed_layout.page])
+                        self._mount_body(layout)
+                    self.art.portrait_box = self.displayed_layout.portrait_box
+                    break
+        self._schedule_warm()
 
     def _navigation(self, rail, h, tabs):
         p = self.px
-        self.canvas.create_image(p(18), p(33), image=self.brand_icon, anchor="w", tags=("ink", "brand"))
+        layout = self.building
+        self.canvas.create_image(p(18), p(33), image=self.brand_icon, anchor="w", tags=(layout.tag, "brand"))
         self.text(62, 33, "妍姿助手", 21, bold=True)
         for name, y, height in tabs:
-            self._rail_button(name, 18, y, rail - 33, height, "Selected" if self.page == name else "Nav")
-            if self.page == name:
+            self._rail_button(name, 18, y, rail - 33, height, "Selected" if layout.page == name else "Nav")
+            if layout.page == name:
                 self.canvas.create_rectangle(p(13), p(y - height / 2 + 2), p(16), p(y + height / 2 - 2),
-                                             fill=self.accent, width=0, tags="ink")
+                                             fill=PALETTES[layout.school][0], width=0, tags=layout.tag)
         height = max(33, self.widgets["overlay_settings"].winfo_reqheight() / self.scale)
         self._rail_button("overlay_settings", 18, h - 99, rail - 33, height, "Link")
         self.text(20, h - 63, "原作  @小柴胡", 12, color=MUTED)
@@ -647,34 +1027,35 @@ class DesktopUI:
         self.text(20, h - 23, "问题反馈临时群1137676197", 12, color=MUTED)
 
     def _header(self, left, right):
-        heading = PAGES[self.page]
+        layout = self.building
+        heading = PAGES[layout.page]
         title = self.text(left + CARD_PAD, 38, heading, PAGE_TITLE, bold=True)
         start = self.canvas.bbox(title)[2] / self.scale + 22
-        end = right - (CARD_PAD if self.page == "advanced" else 237)
-        self.app.status_label.configure(wraplength=self.px(end - start - 14))
+        end = right - (CARD_PAD if layout.page == "advanced" else 237)
+        layout.wraplength = self.px(end - start - 14)
         # Native requested width keeps short status messages compact, while
         # wraplength gives long running sequences the rest of the header.
         self.control("status", start, 38, 0, 0)
-        if self.page == "advanced":
+        if layout.page == "advanced":
             return
         self.text(right - 218, 38, "助手开关快捷键")
-        self.control("toggle" if self.school == "yunchang" else "ft_toggle", right - 100, 38, 82)
+        self.control("toggle" if layout.school == "yunchang" else "ft_toggle", right - 100, 38, 82)
 
     def _section_title(self, left, top, title):
         return self.text(left + CARD_PAD, top + 24, title, SECTION_TITLE, bold=True)
 
     def _help(self, name, label):
-        x = self.canvas.bbox(label)[2] / self.scale + 6
-        y = self.canvas.coords(label)[1] / self.scale
+        x = (self.ink.bbox(label)[2] + self.ink_origin[0]) / self.scale + 6
+        y = (self.ink.coords(label)[1] + self.ink_origin[1]) / self.scale
         self.control(name, x, y, 19, 19)
         return x + 19
 
-    def _capture_title(self, left, top, title):
-        help_right = self._help("capture_help", self._section_title(left, top, title))
+    def _capture_title(self, left, top, title, help_badge):
+        help_right = self._help(help_badge, self._section_title(left, top, title))
         self.text(help_right + 9, top + 24, "双击键位框录入", COLUMN_LABEL, color=MUTED)
 
     def _advanced(self, left, right, top):
-        self._capture_title(left, top, "最低血量专用触发按键")
+        self._capture_title(left, top, "最低血量专用触发按键", "advanced_capture_help")
         x = left + CARD_PAD
         for i, (label, key) in enumerate((("上元点鬟", "sy_low"), ("翔鸾舞柳", "xl_low"))):
             y = top + 65 + 41 * i
@@ -686,16 +1067,16 @@ class DesktopUI:
         width = min(420, right - x - 260)
         self._help("overlay_opacity_help", self.text(x, y, "不透明度"))
         self.control("overlay_opacity", x + 200, y, width, 29)
-        self._draw_slider_track(self.px(width))
+        self.building.slider_width = self.px(width)
         self.control("overlay_opacity_value", x + 211 + width, y, 45, 24)
         y += 38
-        self._help("overlay_toggle_help", self.text(x, y, "自动／手动选人切换键"))
+        label = "助手流程切换键" if self.building.school == "yunchang" else "自动／手动目标切换键"
+        self._help("overlay_toggle_help", self.text(x, y, label))
         self.control("overlay_toggle", x + 200, y, 188)
 
     def _column_headers(self, left, right, top, columns):
-        p = self.px
-        self.canvas.create_rectangle(p(left + 10), p(top + 43), p(right - 10), p(top + 69),
-                                     fill=self.paper, width=0, tags="ink")
+        self.ink.create_rectangle(self.ink_x(left + 10), self.ink_y(top + 43), self.ink_x(right - 10), self.ink_y(top + 69),
+                                  fill=PALETTES[self.building.school][2], width=0, tags=self.building.tag)
         return [self.text(x, top + 56, title, COLUMN_LABEL, bold=True, color=MUTED) for x, title in columns]
 
     def _yunchang(self, left, right, top, bottom):
@@ -730,7 +1111,7 @@ class DesktopUI:
         self.hide_hint()
         canvas = self.canvas
         margin = self.px(5)
-        top = badge.winfo_y()
+        top = badge.winfo_rooty() - canvas.winfo_rooty()
         below = top + badge.winfo_height() + margin
         space_below = canvas.winfo_height() - below
         bubble = self.help_bubble = tk.Frame(canvas, bg=self.paper, highlightthickness=1,
@@ -751,7 +1132,8 @@ class DesktopUI:
         bubble.update_idletasks()
         if self.help_bubble is not bubble:
             return
-        x = max(0, min(badge.winfo_x(), canvas.winfo_width() - bubble.winfo_reqwidth() - margin))
+        left = badge.winfo_rootx() - canvas.winfo_rootx()
+        x = max(0, min(left, canvas.winfo_width() - bubble.winfo_reqwidth() - margin))
         y = max(0, top - margin - bubble.winfo_reqheight()) if above else below
         bubble.place(x=x, y=y)
         bubble.lift()
@@ -781,7 +1163,7 @@ class DesktopUI:
             if i == 2:
                 self.text(x, y + step / 2, "爆发流程", bold=True)
             if i in (2, 3):
-                self.text(fields_x - 12, y, title, CAPTION, color=self.accent, anchor="e")
+                self.text(fields_x - 12, y, title, CAPTION, color=PALETTES[self.building.school][0], anchor="e")
             else:
                 self.text(x, y, title, bold=True)
             for j, (key, label) in enumerate(fields):
@@ -794,8 +1176,38 @@ class DesktopUI:
                 self.text(field_left, y, label)
                 self.control(key, field_end - width, y, width)
 
+    def _yun_flow_timeline(self, left, top, card, value_offset):
+        x = left + CARD_PAD
+        tab_width = (card - 2 * CARD_PAD - 12) / 3
+        for index, flow in enumerate(YUN_FLOW_IDS):
+            self.control(f"flow_tab_{flow}", x + index * (tab_width + 6), top + 55, tab_width)
+
+        value_x = left + value_offset
+        self._switch_control("yun_flow_enabled", value_x - 4, top + 24)
+        accent, _, paper, _, _ = PALETTES["yunchang"]
+        steps = (("选人", "target_before"), ("使用 GCD 技能", None),
+                 ("选人", "target_after"), ("回雪", None))
+        first, gap = top + 86, 29
+        last = first + gap * (len(steps) - 1)
+        center = self.ink_x(x + 7)
+        tags = self.building.tag, "yun-flow-path"
+        self.ink.create_line(center, self.ink_y(first), center, self.ink_y(last),
+                             fill=accent, width=self.px(2), tags=tags)
+        radius = self.px(5)
+        for index, (label, field) in enumerate(steps):
+            y = first + index * gap
+            cy = self.ink_y(y)
+            self.ink.create_oval(center - radius, cy - radius, center + radius, cy + radius,
+                                 fill=accent if index == 0 else paper, outline=accent, width=self.px(2), tags=tags)
+            self.ink.addtag_withtag("yun-flow-path", self.text(x + 22, y, label, bold=True))
+            if field:
+                self.control(field, value_x, y, min(186, card - value_offset - CARD_PAD))
+
+        switch_end = self._switch_control("wanqing", value_x - 4, last)
+        self.control("wanqing_help", switch_end + 5, last, 19, 19)
+
     def _settings(self, left, right, top, bottom):
-        yun = self.school == "yunchang"
+        yun = self.building.school == "yunchang"
         mid = (left + right) / 2
         card = mid - left - 6
         other = mid + 6
@@ -811,30 +1223,12 @@ class DesktopUI:
         # baseline grid. Leave space after each value for its unit.
         field_width = min(186, card - value_offset - 52)
         if yun:
-            # Read down the timeline. The two editable steps sit beside the
-            # skills they target, on the same grid as the timing controls.
-            spine = left + CARD_PAD + 6
-            flow_gap = (bottom - 20 - first) / 4
-            p = self.px
-            self.canvas.create_line(p(spine), p(first), p(spine), p(first + 3 * flow_gap),
-                                    fill=self.rule, width=2, tags="ink")
-            for i, (label, field) in enumerate((("选人", "target_before"), ("使用 GCD 技能", None),
-                                                ("选人", "target_after"), ("回雪", None))):
-                y = first + i * flow_gap
-                self.canvas.create_oval(p(spine - 4), p(y - 4), p(spine + 4), p(y + 4),
-                                        fill=self.accent if field else self.paper, outline=self.accent, tags="ink")
-                self.text(spine + 13, y, label, bold=not field)
-                if field:
-                    self.control(field, left + value_offset, y, min(186, card - value_offset - CARD_PAD))
-            check_x = left + CARD_PAD - 4
-            check_width = self.widgets["wanqing"].winfo_reqwidth() / self.scale
-            self.control("wanqing", check_x, bottom - 20, check_width, 24)
-            self.control("wanqing_help", check_x + check_width + 5, bottom - 20, 19, 19)
+            self._yun_flow_timeline(left, top, card, value_offset)
             right_fields = (("接回雪延迟", "delay_ms", "ms"),
                             ("二段回雪时间", "loop_interval_s", "s"),
                             ("选人后等待", "target_delay_ms", "ms"))
         else:
-            self.control("ft_use_macro", left + CARD_PAD - 4, first, 164, 26)
+            self._switch_control("ft_use_macro", left + CARD_PAD - 4, first)
             self.text(left + CARD_PAD, first + gap, "游戏内宏按键")
             self.control("ft_macro_key", left + value_offset, first + gap, field_width)
             self.text(left + CARD_PAD, first + 2 * gap, "手动爆发时，见圣蝎、碧蝶后依次确认。", CAPTION, color=MUTED)
@@ -851,28 +1245,46 @@ class DesktopUI:
 
     def mark_settings_changed(self, dirty):
         if dirty != self.save_dirty:
-            self.widgets["save"].configure(style="Unsaved.TButton" if dirty else "Primary.TButton")
-        self.save_dirty = dirty
-        if dirty and self.save_bounds:
+            self.save_dirty = dirty
+            self._style_save_button()
+            self._pause_save_shimmer()
+            if self.pending_draw is None:
+                self._sync_save_shimmer()
+
+    def _pause_save_shimmer(self):
+        if self.pending_save_glow is not None:
+            self.canvas.after_cancel(self.pending_save_glow)
+            self.pending_save_glow = None
+        self.save_shimmer.stop()
+
+    def _schedule_save_shimmer(self):
+        if self.save_dirty and self.pending_save_glow is None and self.save_shimmer.timer is None:
+            self.pending_save_glow = self.canvas.after(120, self._sync_save_shimmer)
+
+    def _sync_save_shimmer(self):
+        self.pending_save_glow = None
+        if self.save_dirty and self.save_bounds and self.canvas.winfo_ismapped():
             self.save_shimmer.start(self.save_bounds, self.px(5))
         else:
             self.save_shimmer.stop()
 
+    def _style_save_button(self, school=None):
+        role = "Unsaved" if self.save_dirty else "Primary"
+        self._set_style("save", f"{school or self.palette_school or self.school}.{role}.TButton")
+
     def _footer(self, left, right, foot, h):
         y = (foot + h - 10) / 2
-        self.control("foreground_guard", left + 14, y, 92, 26)
-        self.text(left + 112, y, "请在游戏窗口启停助手", 12, color=MUTED)
+        switch_end = self._switch_control("foreground_guard", left + 14, y)
+        self.text(switch_end + 8, y, "请在游戏窗口启停助手", 12, color=MUTED)
         for name, offset, width in (("import", 310, 85), ("export", 215, 85), ("save", 120, 104)):
             height = max(32, self.widgets[name].winfo_reqheight() / self.scale)
             self.control(name, right - offset, y, width, height)
-        rim = height / 2 + 3
-        self.save_bounds = tuple(self.px(v) for v in (right - 123, y - rim, right - 13, y + rim))
-        self.mark_settings_changed(self.save_dirty)
 
 OVERLAY_COLORS = {
     "yunchang": ("#302532", "#ba6582", "#f1acc3", "#fff0f5"),
     "feitian": ("#2b2537", "#9f80c9", "#dcc1f5", "#faf0ff"),
 }
+FEITIAN_TARGET_LABELS = ("自动目标", "手动目标")
 
 
 class StatusOverlay:
@@ -1070,41 +1482,76 @@ class StatusOverlay:
         for item, color in zip(self.chips[index], colors):
             self.surface.itemconfigure(item, fill=color)
 
-    def _settle_highlight(self):
-        self.animation = None
-        self._paint_step(self.active_step, (self.outline, self.active_fill, self.fill))
-
     def _cancel_glow(self):
         self.protection_glow.stop()
         if self.animation is not None:
             self.surface.after_cancel(self.animation)
             self.animation = None
 
-    def _layout_mode(self, manual, hotkey):
+    def _settle_highlight(self):
+        self.animation = None
+        self._paint_step(self.active_step, (self.outline, self.active_fill, self.fill))
+
+    def _layout_mode(self, labels, selected, hotkey, switchable):
         surface, p = self.surface, self.px
         surface.delete("mode")
-        y = p(91)
-        mode = "手动选人" if manual else "自动选人"
-        self.mode_text = surface.create_text(self.pad, y, text=mode, font=self.step_font, anchor="w",
-                                             fill="#fff7fb", tags="mode")
-        left = self.pad + self.step_font.measure(mode) + p(11)
-        if hotkey:
-            label = key_label(hotkey)
-            width = max(p(24), self.step_font.measure(label) + p(15))
-            keycap = rounded_fill((width, p(22)), p(5), "#46394a", "#b5a4b6")
-            self.keycap_image = ImageTk.PhotoImage(keycap, master=surface)
-            surface.create_image(left, y - p(11), anchor="nw", image=self.keycap_image, tags="mode")
-            self.keycap_text = surface.create_text(left + width / 2, y, text=label, font=self.step_font,
-                                                   fill="#fff7fb", tags="mode")
-            left += width + p(8)
-        else:
-            self.keycap_text = None
-        label = "切换" if hotkey else "未绑定切换键"
-        self.mode_caption = surface.create_text(left, y, text=label, font=self.step_font, anchor="w",
-                                                fill="#e0d1e1", tags="mode")
-        self.mode_width = left + self.step_font.measure(label) + p(2) - self.pad
+        y, height = p(92), p(25)
+        widths = [max(p(53), self.step_font.measure(label) + p(22)) for label in labels]
+        plate = rounded_fill((sum(widths), height), height // 2, "#46394a", "#776579")
+        inset = max(1, p(1.5))
+        index = labels.index(selected)
+        selected_plate = rounded_fill((widths[index] - 2 * inset, height - 2 * inset),
+                                      height // 2 - inset, self.active_fill, self.active_rim)
+        plate.alpha_composite(selected_plate, (sum(widths[:index]) + inset, inset))
+        self.mode_plate = ImageTk.PhotoImage(plate, master=surface)
+        surface.create_image(self.pad, y, image=self.mode_plate, anchor="w", tags="mode")
+        left = self.pad
+        self.mode_segments = []
+        for label, width in zip(labels, widths):
+            is_current = label == selected
+            item = surface.create_text(left + width / 2, y, text=label, font=self.step_font,
+                                       fill=self.fill if is_current else "#eee4ee", tags="mode")
+            self.mode_segments.append(item)
+            if is_current:
+                self.mode_text = item
+            left += width
+        self.mode_caption = self.keycap_text = None
+        if switchable:
+            left += p(12)
+            label = "切换键"
+            self.mode_caption = surface.create_text(left, y, text=label, font=self.step_font, anchor="w",
+                                                    fill="#e0d1e1", tags="mode")
+            left += self.step_font.measure(label) + p(7)
+            key = key_label(hotkey) if hotkey else "未绑定"
+            width = max(p(24), self.step_font.measure(key) + p(14)) if hotkey else self.step_font.measure(key)
+            if hotkey:
+                keycap = rounded_fill((width, p(22)), p(5), "#46394a", "#b5a4b6")
+                self.keycap_image = ImageTk.PhotoImage(keycap, master=surface)
+                surface.create_image(left, y, anchor="w", image=self.keycap_image, tags="mode")
+            self.keycap_text = surface.create_text(left + width / 2, y, text=key, font=self.step_font,
+                                                  fill="#fff7fb" if hotkey else "#e0d1e1", tags="mode")
+            left += width
+        self.mode_width = left + p(2) - self.pad
 
-    def show(self, slots, manual, status, active=None, *, school="yunchang", hotkey="", protecting=False, stopped=False):
+    def show(self, slots, manual, status, active=None, *, school="yunchang", hotkey="", protecting=False,
+             stopped=False, flow_label="", flow_labels=(), switchable=True):
+        is_hidden = self.window.state() == "withdrawn"
+        if is_hidden and stopped:
+            return
+        self._render(slots, manual, status, active, school, hotkey, protecting, stopped, flow_label,
+                     flow_labels, switchable)
+        if is_hidden:
+            self._restore_position()
+            self.window.deiconify()
+
+    def prepare(self, slots, manual, *, school="yunchang", hotkey="", flow_label="", flow_labels=(), switchable=True):
+        if self.window.state() == "withdrawn":
+            status = "等待触发" if school == "yunchang" else "常态刷血"
+            self._render(slots, manual, status, None, school, hotkey, False, False, flow_label,
+                         flow_labels, switchable)
+
+    def _render(self, slots, manual, status, active, school, hotkey, protecting, stopped, flow_label,
+                flow_labels, switchable):
         recolor = school != self.school
         self.school, self.stopped = school, stopped
         self.fill, self.outline, self.active_fill, self.active_rim = OVERLAY_COLORS[school]
@@ -1131,18 +1578,25 @@ class StatusOverlay:
             elif active is not None:
                 self._paint_step(active, (self.active_rim, self.active_fill, self.fill))
                 self.animation = self.surface.after(140, self._settle_highlight)
-        if self.last_mode != (manual, hotkey) or recolor:
-            self.last_mode = (manual, hotkey)
-            self._layout_mode(manual, hotkey)
+        if school == "feitian":
+            labels, selected = FEITIAN_TARGET_LABELS, FEITIAN_TARGET_LABELS[bool(manual)]
+            switchable = True
+        else:
+            labels = tuple(flow_labels) or (flow_label or "手动目标",)
+            selected = flow_label if flow_label in labels else labels[0]
+            switchable = switchable and len(labels) > 1
+        mode = labels, selected, hotkey if switchable else "", switchable
+        self.last_mode_args = manual, hotkey, flow_label, flow_labels, switchable
+        if self.last_mode != mode or recolor:
+            self.last_mode = mode
+            self._layout_mode(*mode)
         self._resize_surface()
-        if self.window.state() == "withdrawn":
-            self._restore_position()
-            self.window.deiconify()
 
     def show_stopped(self):
         if self.last_flow is not None:
-            manual, hotkey = self.last_mode
-            self.show(self.last_flow, manual, "助手已停止", school=self.school, hotkey=hotkey, stopped=True)
+            manual, hotkey, flow_label, flow_labels, switchable = self.last_mode_args
+            self.show(self.last_flow, manual, "助手已停止", school=self.school, hotkey=hotkey, stopped=True,
+                      flow_label=flow_label, flow_labels=flow_labels, switchable=switchable)
 
     def hide(self):
         self._cancel_glow()

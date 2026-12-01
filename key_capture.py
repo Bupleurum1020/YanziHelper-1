@@ -86,7 +86,7 @@ class KeyCapture:
         box.focus_set()
         self.previous_style = box.cget("style")
         self.previous_status = self.app.status_label.cget("text")
-        box.configure(style="Capture.TCombobox")
+        box.configure(style=f"{self.app.view.school}.Capture.TCombobox")
         self._prompt(self.PROMPT if self.fields[box] not in MOUSE_TRIGGER_FIELDS else
                      "请按新键、鼠标侧键或滚轮 · Esc 取消 · Backspace 或 Delete 清空")
         return "break"
@@ -104,7 +104,11 @@ class KeyCapture:
         if event.keysym == "Escape":
             self.cancel()
             return "break"
-        if event.state & (0x1 | 0x4 | 0x8 | 0x20000):
+        # Windows Tk 8.6 uses bit 0x8 for Num Lock and reports Alt separately.
+        modifier_mask = 0x1 | 0x4 | 0x20000
+        if not self.windows:
+            modifier_mask |= 0x8
+        if event.state & modifier_mask:
             self._prompt("请松开修饰键，再按一个新键 · Esc 取消")
             return "break"
         if event.keysym in ("BackSpace", "Delete"):

@@ -10,6 +10,7 @@ import time
 import traceback
 import wave
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 
@@ -76,7 +77,7 @@ def run(report_path: Path) -> int:
     in-memory recorder instead of loading a library or changing any device.
     """
     started = time.monotonic()
-    deadline = started + 10
+    deadline = started + 20
     report = {
         "status": "FAIL",
         "frozen": bool(getattr(sys, "frozen", False)),
@@ -117,15 +118,25 @@ def run(report_path: Path) -> int:
                 raise TimeoutError(message)
             time.sleep(0.002)
 
+    def tap(trigger):
+        ui.events.put(("press", trigger))
+        ui.events.put(("release", trigger))
+
     def trace(trigger, expected, label):
         offset = len(recorder.snapshot())
         # Queue a complete tap before the worker can depend on key hold time.
-        ui.events.put(("press", trigger))
-        ui.events.put(("release", trigger))
+        tap(trigger)
         pump_until(lambda: len(recorder.snapshot()) >= offset + len(expected), label + " timed out")
         actual = recorder.snapshot()[offset:]
         require(actual == expected, f"{label}: expected {expected}, received {actual}")
         check(label, trigger=trigger, keys=actual)
+
+    def overlay_mode():
+        return ui.overlay.surface.itemcget(ui.overlay.mode_text, "text")
+
+    def switch_mode(expected):
+        tap("v")
+        pump_until(lambda: overlay_mode() == expected, "could not switch to " + expected)
 
     try:
         module = sys.modules.get("__main__")
@@ -133,7 +144,7 @@ def run(report_path: Path) -> int:
             import YanziHelper as module
         import tkinter as tk
         import pydd
-        from app_config import key_label
+        from app_config import YUN_FLOW_DEFAULTS, enabled_yun_flows, key_label, yun_flow_settings
         from keyboard_hook import WheelPulse
 
         config_path = (module.BUNDLED_CONFIG_FILE if report["frozen"]
@@ -141,7 +152,7 @@ def run(report_path: Path) -> int:
         require(config_path.is_file(), "bundled/default configuration missing")
         bundled_config = module.read_config_file(config_path)
         require(bool(bundled_config), "bundled/default configuration has no usable [SETTINGS]")
-        module.validate_config(bundled_config)
+        bundled_config = module.validate_config(bundled_config)
         with config_path.open("rb") as stream:
             report["bundled_config_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         if report["frozen"]:
@@ -155,7 +166,7 @@ def run(report_path: Path) -> int:
         require(dll_hash == HID_DLL_SHA256, "incorrect ddhid.63340.dll SHA-256")
         check("matching_hid_dll_bundled_without_loading", sha256=dll_hash)
 
-        patch(module, "load_config", lambda: dict(module.DEFAULTS))
+        patch(module, "load_config", lambda: dict(bundled_config))
         patch(module, "save_config", lambda data: saved_configs.append(dict(data)))
         patch(module, "play_sound", lambda *args, **kwargs: None)
         patch(module, "DDDriverSession", forbid_driver)
@@ -183,9 +194,8 @@ def run(report_path: Path) -> int:
         patch(ui.overlay, "_restore_position", lambda: ui.overlay.window.geometry("+30000+30000"))
         root.update_idletasks()
         require(root.state() == "withdrawn", "self-test unexpectedly displayed its window")
-        require(root.title() == f"妍姿助手 {module.APP_VERSION}", "main window version is missing")
         require(ui.hook._thread is None, "self-test unexpectedly started a keyboard listener")
-        from desktop_ui import DEFAULT_SIZE
+        from desktop_ui import DEFAULT_SIZE, FLOW_TARGETS
         # A withdrawn root can temporarily request scrollbars before the window
         # manager allocates its client area. Check the requested design viewport.
         width, height = ui.view.canvas.winfo_reqwidth(), ui.view.canvas.winfo_reqheight()
@@ -199,7 +209,39 @@ def run(report_path: Path) -> int:
         require(key_label("wheel_up") in ui.key_combos["sy1"].cget("values")
                 and key_label("wheel_up") not in ui.key_combos["sy2"].cget("values"),
                 "wheel appeared outside its supported trigger controls")
+        require(root.title() == f"妍姿助手 {module.APP_VERSION}", "main window version is missing")
         check("hidden_ui_and_layout", version=module.APP_VERSION, requested_width=width, requested_height=height)
+
+        # Tk must allocate the canvas before the first layout can be drawn.
+        root.attributes("-alpha", 0)
+        root.deiconify()
+        root.update()
+        if sys.platform == "win32":
+            from ctypes import WinDLL, wintypes
+
+            send_message = WinDLL("user32").SendMessageW
+            send_message.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+            send_message.restype = wintypes.LPARAM
+            window = int(root.wm_frame(), 16)
+            wm_geticon = 0x007F
+            require(all(send_message(window, wm_geticon, size, 0) for size in (0, 1)),
+                    "main window is missing its small or large icon")
+            check("main_window_icon")
+        flow_canvas = ui.view.bodies["yunchang"]
+        flow_steps = ("选人", "使用 GCD 技能", "选人", "回雪")
+        for flow, targets in (
+            ("whack", (FLOW_TARGETS["lowest"], FLOW_TARGETS["lowest"])),
+            ("hot", (FLOW_TARGETS["ally"], FLOW_TARGETS["none"])),
+            ("manual", ("手动选人", FLOW_TARGETS["none"])),
+        ):
+            ui.view.widgets[f"flow_tab_{flow}"].invoke()
+            root.update_idletasks()
+            require(tuple(flow_canvas.itemcget(item, "text") for item in flow_canvas.find_withtag("yun-flow-path")
+                          if flow_canvas.type(item) == "text") == flow_steps, "missing four-step path in " + flow)
+            require(tuple(ui.view.widgets[f"target_{stage}"].get() for stage in ("before", "after")) == targets,
+                    "unexpected timeline targets in " + flow)
+        root.withdraw()
+        check("three_tabs_display_four_flow_steps", steps=flow_steps)
 
         from PIL import ImageTk
         from desktop_ui import PALETTES
@@ -218,10 +260,11 @@ def run(report_path: Path) -> int:
                 require(sound.getnframes() > 0 and sound.getnchannels() > 0,
                         filename + " contains no audio frames")
         check("bundled_pcm_sounds_without_playback")
-        require(ui.collect_config() == module.DEFAULTS, "legacy default settings changed in UI")
+        require(ui.collect_config() == bundled_config, "first-run settings differ from the bundled template")
+        require(ui.view.collect_yun_flow_settings() == YUN_FLOW_DEFAULTS, "first-run flow defaults changed")
         require(ui.dd is None and ui.engine is None and not recorder.loaded,
                 "opening settings unexpectedly initialized keyboard output")
-        check("legacy_defaults")
+        check("first_run_uses_manual_target")
         with ui.profile_dialog():
             require(ui.hook._state.toggle == "", "file dialog did not suspend the hotkey")
             ui.toggle_macro()
@@ -230,15 +273,15 @@ def run(report_path: Path) -> int:
         require(ui.events.empty(), "file dialog left a delayed enable event")
         check("profile_dialog_blocks_hotkey_reentry")
         ui.toggle_macro()
-        require(ui.macro_enabled, "legacy settings failed to enable")
+        require(ui.macro_enabled, "first-run settings failed to enable")
         require(type(ui.dd) is pydd.PyDD and recorder.loaded == [module.DD_DLL],
                 "normal entry point did not open the HID 63340 library through PyDD")
         dd = ui.dd
         report["input_backend"] = type(ui.dd).__name__
         check("dd_keyboard_backend")
-        trace("e", ["f10", "f11"], "legacy_upper_hot_without_selection")
+        trace("e", ["f10", "f11"], "first_run_upper_hot_without_selection")
         ui.stop_macro()
-        pump_until(lambda: not ui.stopping, "legacy macro did not finish stopping")
+        pump_until(lambda: not ui.stopping, "first-run macro did not finish stopping")
 
         configured = {
             **module.DEFAULTS,
@@ -255,9 +298,11 @@ def run(report_path: Path) -> int:
             "loop_interval_s": ".08",
         }
         ui.apply_config(configured)
-        require(ui.collect_config() == configured, "new settings failed UI roundtrip")
-        require(ui.view.widgets["target_after"].get() == module.TARGET_MODES["lowest"], "legacy targeting migration failed")
-        check("new_settings_roundtrip")
+        require(ui.collect_config() == {**configured, **yun_flow_settings(configured)}, "legacy settings failed UI roundtrip")
+        require(enabled_yun_flows(ui.collect_config()) == ("hot", "manual"), "legacy profile lost its automatic flow")
+        ui.view.widgets["flow_tab_hot"].invoke()
+        require(ui.view.widgets["target_after"].get() == FLOW_TARGETS["lowest"], "legacy targeting migration failed")
+        check("legacy_targeting_migrates_to_hot_and_manual")
         ui.toggle_macro()
         require(ui.macro_enabled, "new settings failed to enable")
         trace("z", ["f5", "f10", "f11"], "lowest_upper_hot_overrides_ally_mode")
@@ -272,13 +317,10 @@ def run(report_path: Path) -> int:
         require(ui.overlay.window.state() != "withdrawn", "running overlay hidden")
         require(ui.overlay.heading.cget("text").startswith("妍姿助手"), "wrong Yunchang overlay title")
         require(ui.overlay.surface.itemcget(ui.overlay.keycap_text, "text") == "V", "Yunchang overlay keycap mismatch")
-        ui.events.put(("press", "v"))
-        ui.events.put(("release", "v"))
+        switch_mode("手动目标")
         trace("e", ["f10", "f11"], "manual_target_skips_both_slots")
-        require(ui.overlay.surface.itemcget(ui.overlay.mode_text, "text") == "手动选人", "manual overlay text mismatch")
         trace("r", ["f8", "f11"], "manual_wangmu_then_hx")
-        ui.events.put(("press", "v"))
-        ui.events.put(("release", "v"))
+        switch_mode("铺 HoT")
         trace("e", ["tab", "f10", "f5", "f11"], "automatic_target_restored")
         trace("r", ["tab", "f8", "f5", "f11"], "wangmu_then_hx")
         suppressed, watched = module.hotkey_sets(ui.active_config)
@@ -310,7 +352,7 @@ def run(report_path: Path) -> int:
         wheel_config = {**configured, "target_before": "none", "target_after": "none",
                         "sy1": "wheel_up", "xl1": "wheel_down", "wm1": "x1", "loop_interval_s": ".25"}
         ui.apply_config(wheel_config)
-        require(ui.collect_config() == wheel_config, "mouse triggers failed UI roundtrip")
+        require(ui.collect_config() == {**wheel_config, **yun_flow_settings(wheel_config)}, "mouse triggers failed UI roundtrip")
         ui.toggle_macro()
         require(ui.macro_enabled, "mouse trigger settings failed to enable")
         offset = len(recorder.snapshot())
@@ -327,6 +369,50 @@ def run(report_path: Path) -> int:
         ui.stop_macro()
         pump_until(lambda: not ui.stopping, "mouse trigger checks did not finish stopping")
 
+        three_flows = {**configured, **YUN_FLOW_DEFAULTS,
+                       "yun_whack_enabled": "1", "yun_hot_enabled": "1", "yun_manual_enabled": "0",
+                       "delay_ms": "300"}
+        ui.apply_config(three_flows)
+        ui.view.widgets["flow_tab_manual"].invoke()
+        ui.view.widgets["yun_flow_enabled"].invoke()
+        require(enabled_yun_flows(ui.collect_config()) == ("whack", "hot", "manual"),
+                "flow settings did not retain all three switch values")
+        require(overlay_mode() == "打地鼠", "stopped flow indicator did not follow the edited profile")
+        require(tuple(ui.overlay.surface.itemcget(item, "text") for item in ui.overlay.mode_segments)
+                == ("打地鼠", "铺 HoT", "手动目标"), "Yunchang overlay did not show all enabled flows")
+        ui.toggle_macro()
+        require(ui.macro_enabled, "three-flow Yunchang profile failed to enable")
+        trace("e", ["f5", "f10", "f5", "f11"], "whack_preset_selects_lowest_twice")
+        offset = len(recorder.snapshot())
+        tap("e")
+        pump_until(lambda: len(recorder.snapshot()) >= offset + 2, "Yunchang did not reach the GCD step")
+        switch_mode("铺 HoT")
+        pump_until(lambda: len(recorder.snapshot()) >= offset + 3, "Yunchang did not complete after switching")
+        require(recorder.snapshot()[offset:] == ["f5", "f10", "f11"],
+                "switching flows did not update the pending selection step")
+        check("switch_flow_after_gcd_updates_only_pending_selection", keys=recorder.snapshot()[offset:])
+        trace("e", ["tab", "f10", "f11"], "hot_preset_selects_ally_before_gcd")
+        switch_mode("手动目标")
+        trace("z", ["f10", "f11"], "manual_flow_keeps_target_even_for_dedicated_key")
+        switch_mode("打地鼠")
+        ui.stop_macro()
+        pump_until(lambda: not ui.stopping, "three-flow Yunchang did not finish stopping")
+
+        for flow, next_mode in (("whack", "铺 HoT"), ("hot", "手动目标")):
+            ui.view.widgets[f"flow_tab_{flow}"].invoke()
+            ui.view.widgets["yun_flow_enabled"].invoke()
+            require(overlay_mode() == next_mode, "stopped flow did not advance after disabling " + flow)
+        require(ui.overlay.keycap_text is None, "single-flow Yunchang showed a switch-key hint")
+        ui.toggle_macro()
+        require(ui.macro_enabled and "v" not in ui.hook._state.suppressed,
+                "single-flow Yunchang intercepted the configured switch key")
+        tap("v")
+        trace("e", ["f10", "f11"], "single_flow_does_not_switch")
+        require(overlay_mode() == "手动目标", "single-flow mode changed")
+        ui.stop_macro()
+        pump_until(lambda: not ui.stopping, "single-flow Yunchang did not finish stopping")
+        check("single_flow_hides_switch_key_while_stopped")
+
         configured = {**configured, "school": "feitian", "ft_loop_ms": "50"}
         ui.apply_config(configured)
         offset = len(recorder.snapshot())
@@ -338,9 +424,39 @@ def run(report_path: Path) -> int:
         require("飞天助手" in ui.overlay.heading.cget("text") and "常态刷血" in ui.overlay.heading.cget("text"),
                 "Feitian overlay title or phase mismatch")
         check("feitian_healing_loop", keys=loop_keys)
+        require(tuple(ui.overlay.surface.itemcget(item, "text") for item in ui.overlay.mode_segments)
+                == ("自动目标", "手动目标"), "Feitian overlay showed Yunchang flows")
+        switch_mode("手动目标")
+        offset = len(recorder.snapshot())
+        pump_until(lambda: len(recorder.snapshot()) >= offset + 5, "manual Feitian loop timed out")
+        require("f12" not in recorder.snapshot()[offset + 1:], "manual Feitian still sent target-selection keys")
+        switch_mode("自动目标")
+        offset = len(recorder.snapshot())
+        pump_until(lambda: "f12" in recorder.snapshot()[offset:], "automatic Feitian did not restore target selection")
+        check("feitian_retains_two_target_modes")
         require(len(recorder.worker_ids) == 1, "macro output used more than one worker")
         require(threading.get_ident() not in recorder.worker_ids, "output ran on the Tk thread")
         check("single_output_worker")
+
+        with TemporaryDirectory(prefix="yanzi-selftest-") as folder:
+            preferences = Path(folder) / "preferences.ini"
+            reminders = []
+
+            def acknowledge_reminder(parent, message, *, accent, soft):
+                require(parent is root, "exit reminder did not use the application's window")
+                require((accent, soft) == module.PALETTES["feitian"][:2], "exit reminder did not use the current school palette")
+                reminders.append(message)
+                return True
+
+            patch(module, "LOCAL_PREFERENCES_FILE", preferences)
+            patch(module, "ask_exit_restart_reminder", acknowledge_reminder)
+            error = module.RestartRequired("模拟 DD 停用需重启")
+            ui.show_exit_restart_reminder(error)
+            require(preferences.is_file(), "acknowledgement did not save the local preference")
+            ui.show_exit_restart_reminder(error)
+            require(len(reminders) == 1 and str(error) in reminders[0],
+                    "exit reminder no longer shows once before acknowledgement")
+        check("exit_restart_reminder_persists_acknowledgement")
 
         ui.on_close()
         if not ui.closed:
@@ -349,7 +465,8 @@ def run(report_path: Path) -> int:
                 "application did not finish DD keyboard and library cleanup")
         require(ui.engine.close(timeout=0), "macro worker remains alive after application close")
         require(ui.hook._thread is None, "a global keyboard hook was started")
-        require(saved_configs == [configured], "close did not save the expected in-memory settings")
+        require(saved_configs == [{**configured, **yun_flow_settings(configured)}],
+                "close did not save the expected in-memory settings")
         require(not dialogs and not callbacks, "unexpected error during close")
         check("clean_exit_without_profile_writes")
         report["status"] = "PASS"

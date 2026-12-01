@@ -13,7 +13,7 @@ from unittest.mock import patch
 import wave
 from zipfile import ZipFile
 
-from app_config import DEFAULTS, write_config_file
+from app_config import DEFAULTS, YUN_FLOW_DEFAULTS, write_config_file
 from tools import package_release as package
 
 
@@ -327,7 +327,7 @@ class PackagedSelfTestTests(unittest.TestCase):
                 self.assertEqual(self.profile.read_text(encoding="utf-8"), contents)
 
     def test_hidden_selftest_binds_pass_to_executable_and_bundled_config(self):
-        write_config_file(self.profile, {**DEFAULTS, "toggle": "f4"})
+        write_config_file(self.profile, {**DEFAULTS, **YUN_FLOW_DEFAULTS, "toggle": "f4"})
         original = self.profile.read_bytes()
         self.dll.write_bytes(b"placeholder; must never be loaded")
         shutil.copytree(Path(package.__file__).resolve().parents[1] / "assets", self.folder / "assets")
@@ -351,6 +351,9 @@ class PackagedSelfTestTests(unittest.TestCase):
         checks = {check["name"] for check in report["checks"]}
         self.assertIn("bundled_page_backgrounds", checks)
         self.assertIn("matching_hid_dll_bundled_without_loading", checks)
+        self.assertIn("legacy_targeting_migrates_to_hot_and_manual", checks)
+        self.assertIn("switch_flow_after_gcd_updates_only_pending_selection", checks)
+        self.assertIn("feitian_retains_two_target_modes", checks)
 
     def test_missing_or_wrong_driver_in_frozen_bundle_fails_before_constructing_ui(self):
         write_config_file(self.profile, DEFAULTS)

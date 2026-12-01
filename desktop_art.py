@@ -40,8 +40,13 @@ class Backdrops:
     def __init__(self, asset_dir: Path):
         self.asset_dir = Path(asset_dir)
         self.originals = {}
+        self.scenes = {}
         self.scene_key = None
         self.scene = None
+
+    def clear_scenes(self):
+        self.scenes.clear()
+        self.scene_key = self.scene = None
 
     def _landscape(self, school, size, rail, navigation_bottom):
         filename, head, align, relative_top, zoom, safe_edge, scenery = ARTWORK[school]
@@ -108,7 +113,7 @@ class Backdrops:
         rail = min(width, max(1, int(rail)))
         navigation_bottom = round(height * .22) if navigation_bottom is None else navigation_bottom
         key = (school, width, height, rail, accent, navigation_bottom)
-        if key != self.scene_key:
+        if key not in self.scenes:
             scene = self._landscape(school, size, rail, navigation_bottom)
             ink = ImageColor.getrgb(accent)
             mist = tuple(round(250 * 0.95 + channel * 0.05) for channel in ink)
@@ -118,7 +123,11 @@ class Backdrops:
                 draw = ImageDraw.Draw(scene, "RGBA")
                 draw.rectangle((rail, 0, width - 1, height - 1), fill=(*mist, 48))
                 draw.line((rail, 0, rail, height - 1), fill=(255, 255, 255, 150))
-            self.scene_key, self.scene = key, scene
+            if len(self.scenes) >= 2:
+                self.scenes.pop(next(iter(self.scenes)))
+            self.scenes[key] = scene, self.portrait_box
+        self.scene_key = key
+        self.scene, self.portrait_box = self.scenes[key]
 
         frame = self.scene.copy()
         draw = ImageDraw.Draw(frame, "RGBA")
