@@ -6,8 +6,12 @@ from pathlib import Path
 
 from app_config import (
     DEFAULTS,
+    MOUSE_KEY_LABELS,
+    MOUSE_TRIGGER_FIELDS,
     action_for,
     hotkey_sets,
+    key_label,
+    key_options,
     read_config_file,
     validate_config,
     write_config_file,
@@ -70,6 +74,37 @@ class AppConfigTests(unittest.TestCase):
             self.assertEqual(loaded, cfg)
             self.assertFalse(path.with_suffix(".ini.tmp").exists())
         self.assertEqual(validate_config(loaded), cfg)
+
+    def test_mouse_bindings_are_only_offered_and_accepted_for_helper_triggers(self):
+        fields = {"toggle", "overlay_toggle", "sy1", "xl1", "wm1", "fx1", "bl1", "sy_low", "xl_low",
+                  "ft_toggle", "ft_begin", "ft_confirm", "ft_cw_begin"}
+        self.assertEqual(MOUSE_TRIGGER_FIELDS, fields)
+        for field in fields:
+            for key, label in MOUSE_KEY_LABELS.items():
+                with self.subTest(field=field, key=key):
+                    self.assertIn(key, key_options(field))
+                    self.assertEqual(key_label(key), label)
+                    cfg = self.configured(ft_weapon="a", ft_shengshou="b", **{field: label})
+                    self.assertEqual(cfg[field], key)
+        for field in ("hx1", "hx2", "sy2", "target_low_key", "target_ally_key", "ft_target_key",
+                      "ft_self", "ft_nuwa", "ft_weapon", "ft_shengshou", "ft_plant", "ft_macro_key"):
+            with self.subTest(field=field):
+                self.assertTrue(set(MOUSE_KEY_LABELS).isdisjoint(key_options(field)))
+                with self.assertRaises(ValueError):
+                    self.configured(**{field: "x1"})
+
+    def test_mouse_triggers_roundtrip_and_conflict_as_the_same_key(self):
+        cfg = self.configured(toggle="X1", sy1="wheel_up", xl1="滚轮向下", overlay_toggle="X2")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.ini"
+            write_config_file(path, cfg)
+            self.assertEqual(validate_config(read_config_file(path)), cfg)
+        self.assertEqual(action_for(cfg, "wheel_up")[0], (("f10", 0.0), ("f11", .04)))
+        self.assertTrue({"wheel_up", "wheel_down"}.issubset(hotkey_sets(cfg)[0]))
+        with self.assertRaisesRegex(ValueError, "不能使用同一个按键"):
+            self.configured(toggle="x1", sy1="侧键 X1")
+        with self.assertRaisesRegex(ValueError, "不能使用同一个按键"):
+            self.configured(ft_confirm="wheel_up", ft_begin="滚轮向上")
 
     def test_missing_or_unrelated_file_is_empty(self):
         with tempfile.TemporaryDirectory() as directory:

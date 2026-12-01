@@ -23,9 +23,12 @@ class _Sequence:
     steps: tuple[tuple[str, float], ...]
     repeat: bool
     interval: float
+    selected_at: float
     periodic: PeriodicKey | None = None
     released: bool = False
+    completed_round: bool = False
     wait_for_hx: bool = False
+    wheel: bool = False
     skill_key: str = ""
     keep_after: str = ""
     kept_steps: tuple[tuple[str, float], ...] = ()
@@ -47,7 +50,9 @@ class MacroEngine:
     interrupts a repeat already in progress. A new submission, ``stop()``, or
     ``close()`` cancels every uncommitted step of the old sequence, even its
     first iteration. A held repeat marked wait_for_hx instead hands off after
-    the current round and its interval. Stop and close always cancel both.
+    the current round and its interval. A wheel detent is a protected one-shot.
+    During a protected round and its interval, only the latest next selection
+    waits to run. Stop and close always cancel both.
     Entering the dispatch critical section commits a step;
     its ``dd.key_press`` must finish so the corresponding key-up can run.
     ``stop()`` returns False while a committed call is still finishing and
@@ -71,6 +76,8 @@ class MacroEngine:
         self._token = 0
         self._stop_generation = 0
         self._hx_until = 0.0
+        self._recent_hx_until = 0.0
+        self._recent_hx_since = 0.0
         self._last_skill = ""
         self._progress = None
         self._held: set[str] = set()
@@ -100,13 +107,21 @@ class MacroEngine:
         """Whether there is no committed output, queued work, or recovery."""
         with self._condition:
             return (not self._dispatching and self._pending is None
-                    and self._active is None and not self._recovering)
+                    and self._deferred is None and self._active is None and not self._recovering)
 
     def current_triggers(self):
         with self._condition:
             current = self._pending or self._active
             return (current.trigger if current else None,
                     self._deferred.trigger if self._deferred else None)
+
+    def wheel_is_protected_at(self, when: float) -> bool:
+        """Whether a detent received at `when` already had a round ahead of it."""
+        with self._condition:
+            current = self._pending or self._active
+            return self._recent_hx_since <= when < self._recent_hx_until or bool(
+                current and current.token == self._token and current.wait_for_hx
+                and current.selected_at <= when and (not current.completed_round or current.repeat))
 
     def overlay_state(self):
         """Snapshot the dispatched step and its handoff without blocking on the driver."""
@@ -135,7 +150,7 @@ class MacroEngine:
         steps: tuple[tuple[str, float], ...],
         repeat: bool = False,
         interval: float = 1.2,
-        *, periodic: PeriodicKey | None = None, wait_for_hx: bool = False,
+        *, periodic: PeriodicKey | None = None, wait_for_hx: bool = False, wheel: bool = False,
         skill_key: str = "", keep_after: str = "", kept_steps: tuple[tuple[str, float], ...] = (),
     ) -> bool:
         """Queue the new sequence and return whether it was accepted."""
@@ -147,6 +162,7 @@ class MacroEngine:
             raise ValueError("按键序列不能为空，且每一步必须指定按键")
         if any(not math.isfinite(delay) or delay < 0 for _, delay in normalized):
             raise ValueError("按键延迟必须是非负有限数值")
+        repeat = bool(repeat and not wheel)
         interval = float(interval)
         if not math.isfinite(interval) or interval < 0 or (repeat and interval == 0):
             raise ValueError("循环间隔必须是有限数值，重复执行时必须大于零")
@@ -154,16 +170,24 @@ class MacroEngine:
         with self._condition:
             if self._closed:
                 raise RuntimeError("按键执行器已关闭")
-            if self._faulted or self._recovering or self._stopping or trigger in self._held:
+            if (self._faulted or self._recovering or self._stopping
+                    or (not wheel and trigger in self._held)):
                 return False
-            self._held.add(trigger)
+            if not wheel:
+                self._held.add(trigger)
+            now = time.monotonic()
+            if wheel and self._hx_until < self._recent_hx_until and now < self._recent_hx_until:
+                self._hx_until = self._recent_hx_until
+            self._promote_deferred_locked(now)
             current = self._pending or self._active
-            defer = (current is not None and current.token == self._token and current.wait_for_hx
-                     and (not current.repeat or not current.released or self._deferred is not None))
+            defer = now < self._hx_until or (
+                current is not None and current.token == self._token and current.wait_for_hx
+                and (wheel or not current.repeat or not current.released or self._deferred is not None)
+            )
             if not defer:
                 self._token += 1
-            request = _Sequence(self._token, trigger, normalized, bool(repeat), interval,
-                                periodic, wait_for_hx=wait_for_hx, skill_key=skill_key,
+            request = _Sequence(self._token, trigger, normalized, repeat, interval, selected_at=now,
+                                periodic=periodic, wait_for_hx=wait_for_hx or wheel, wheel=wheel, skill_key=skill_key,
                                 keep_after=keep_after, kept_steps=kept_steps)
             if defer:
                 self._deferred = request
@@ -173,13 +197,20 @@ class MacroEngine:
             self._condition.notify_all()
             return True
 
+    def _promote_deferred_locked(self, now):
+        if (self._active is None and self._pending is None and self._deferred is not None
+                and now >= self._hx_until):
+            self._pending = self._deferred
+            self._pending.selected_at = now
+            self._deferred = None
+
     def release(self, trigger: str) -> None:
         """Finish the first sequence, but cancel subsequent repeats."""
         trigger = trigger.strip().lower()
         with self._condition:
             self._held.discard(trigger)
             for sequence in (self._deferred, self._pending, self._active):
-                if sequence is not None and sequence.trigger == trigger:
+                if sequence is not None and not sequence.wheel and sequence.trigger == trigger:
                     sequence.released = True
             self._condition.notify_all()
 
@@ -190,6 +221,8 @@ class MacroEngine:
         self._pending = None
         self._deferred = None
         self._hx_until = 0.0
+        self._recent_hx_until = 0.0
+        self._recent_hx_since = 0.0
         self._progress = None
         self._recovery_requested = None
         self._recovering = False
@@ -332,13 +365,8 @@ class MacroEngine:
         with self._condition:
             sequence.keeping_target = bool(sequence.kept_steps and sequence.keep_after
                                            and sequence.keep_after == self._last_skill)
+            generation = self._stop_generation
         steps = sequence.kept_steps if sequence.keeping_target else sequence.steps
-        if sequence.wait_for_hx:
-            with self._condition:
-                generation = self._stop_generation
-                remaining = self._hx_until - time.monotonic()
-            if remaining > 0 and not self._wait(sequence, remaining, first):
-                return
         while True:
             periodic = sequence.periodic
             if periodic is not None and time.monotonic() >= periodic.due_at:
@@ -352,16 +380,23 @@ class MacroEngine:
                     return
                 if not self._send_step(sequence, key, first, index):
                     return
-            if sequence.wait_for_hx:
-                with self._condition:
-                    if generation == self._stop_generation and (not sequence.repeat or not first or not sequence.released):
-                        # Keep the remaining channel time even if the player
-                        # releases the held trigger just before pressing another.
-                        self._hx_until = time.monotonic() + sequence.interval
+            with self._condition:
+                sequence.completed_round = True
+                remaining = sequence.interval
+                if sequence.wait_for_hx and generation == self._stop_generation:
+                    # key_press returns only after key-up. Use that completion as
+                    # the start of the interval, including when a handoff waits.
+                    self._recent_hx_since = sequence.selected_at
+                    self._recent_hx_until = time.monotonic() + sequence.interval
+                    # A keyboard tap historically does not arm its own interval.
+                    # A later wheel can still adopt the actual completed round.
+                    if not sequence.repeat or not first or not sequence.released or self._deferred is not None:
+                        self._hx_until = self._recent_hx_until
+                        remaining = max(0, self._hx_until - time.monotonic())
             if not sequence.repeat:
                 return
             first = False
-            if not self._wait(sequence, sequence.interval, first):
+            if not self._wait(sequence, remaining, first):
                 return
             with self._condition:
                 if self._deferred is not None:
@@ -423,9 +458,14 @@ class MacroEngine:
     def _run(self) -> None:
         while True:
             with self._condition:
-                while self._pending is None and self._recovery_requested is None and not self._closed:
+                while not self._closed:
+                    now = time.monotonic()
+                    self._promote_deferred_locked(now)
+                    if self._pending is not None or self._recovery_requested is not None:
+                        break
                     self._notify_stopped_locked()
-                    self._condition.wait()
+                    remaining = self._hx_until - now if self._deferred is not None else None
+                    self._condition.wait(min(remaining, threading.TIMEOUT_MAX) if remaining is not None else None)
                 if self._closed:
                     return
                 recovery = self._recovery_requested
@@ -447,8 +487,5 @@ class MacroEngine:
                 self._report_failure(exc)
             finally:
                 with self._condition:
-                    if self._deferred is not None and self._pending is None:
-                        self._pending = self._deferred
-                        self._deferred = None
                     self._active = None
                     self._notify_stopped_locked()

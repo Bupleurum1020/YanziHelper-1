@@ -6,19 +6,25 @@ so a crashed GUI is cleaned up too. It never loads an input DLL or sends keys.
 from __future__ import annotations
 
 # YH-ORIGIN: Yukki / ssyb | LIFE-01 | publication trace; see NOTICE.md.
+import _winapi
 import ctypes
 from ctypes import wintypes as w
 import json
+import msvcrt
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
 import time
 
-from dd_device import DDDeviceController, DeviceError, RestartRequired, _signature
+from dd_device import DDDeviceController, DeviceError, InstallationRestartRequired, RestartRequired, _signature
 
 MUTEX = r"Global\YanziHelper.DDHID63340.Lifecycle.v1"
+APP_MUTEX = r"Global\YanziHelper.Application.v1"
+INSTALL_APPROVAL_ENV = "YANZI_DD_INSTALL_APPROVAL"
+TERMINAL_ERROR_TYPES = {"restart_required": RestartRequired, "install_restart_required": InstallationRestartRequired}
 
 
 class StopRequestError(DeviceError):
@@ -29,12 +35,34 @@ def write_state(path, **state):
     data = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **state}
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    for attempt in range(3):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            # A Windows reader can briefly deny replacement of the old file.
+            time.sleep(.01)
+
+
+def _read_state_text(path):
+    # Share deletion so the other process can replace the file atomically.
+    share_read_write_delete = 0x7
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, share_read_write_delete,
+                                0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        return stream.read()
 
 
 def read_state(path):
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
+        state = json.loads(_read_state_text(path))
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -73,13 +101,15 @@ class ProcessHandles:
             raise ctypes.WinError(ctypes.get_last_error())
         return result == 258
 
-    def acquire(self):
-        handle = self.dll.CreateMutexW(None, False, MUTEX)
+    def acquire(self, name=MUTEX):
+        handle = self.dll.CreateMutexW(None, False, name)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
         if self.dll.WaitForSingleObject(handle, 0) not in (0, 0x80):
             self.close(handle)
-            raise DeviceError("另一个助手正在使用或清理 DD 驱动，请先关闭它。")
+            if name == APP_MUTEX:
+                raise DeviceError("妍姿助手已打开，请先关闭现有窗口。")
+            raise DeviceError("另一个助手正在使用或清理 DD 驱动，请稍后重试。")
         return handle
 
     def close(self, handle):
@@ -91,7 +121,7 @@ class ProcessHandles:
         self.close(handle)
 
 
-def run_guardian(parent_pid, parent_birth, folder, report_path):
+def run_guardian(parent_pid, parent_birth, folder, report_path, driver_folder=None):
     """Internal executable mode. No Tk, no global hook, no input DLL."""
     # Yukki / ssyb [LIFE-02]: bind cleanup to process identity, including birth time.
     state_path = folder / "state.json"
@@ -100,9 +130,9 @@ def run_guardian(parent_pid, parent_birth, folder, report_path):
     controller = None
     owns_device = False
 
-    def report(phase, **details):
+    def report(phase, *, persist=True, **details):
         # A refused second instance must not overwrite the active one's report.
-        paths = (report_path, state_path) if mutex else (state_path,)
+        paths = (report_path, state_path) if mutex and persist else (state_path,)
         report_errors = {}
         state_written = False
         for path in paths:
@@ -119,30 +149,60 @@ def run_guardian(parent_pid, parent_birth, folder, report_path):
         return state_written
 
     def stop(startup_error=""):
+        nonlocal owns_device
+        owns_device = False
         context = {"startup_error": startup_error} if startup_error else {}
-        error = ""
-        for attempt in range(3):
+        report("stopping", **context)
+        try:
+            snapshot = controller.stop()
+        except Exception as exc:
+            phase = "restart_required" if isinstance(exc, RestartRequired) else "failed"
+            details = {"error": str(exc), "cleanup_ok": False, **context}
             try:
-                snapshot = controller.stop()
-                if startup_error:
-                    report("failed", error=startup_error, cleanup_ok=True, snapshot=snapshot)
-                else:
-                    report("stopped", snapshot=snapshot)
+                details["snapshot"] = controller.backend.snapshot()
+            except Exception as snapshot_exc:
+                details["snapshot_error"] = str(snapshot_exc)
+            report(phase, **details)
+            return False
+        if startup_error:
+            report("failed", error=startup_error, cleanup_ok=True, snapshot=snapshot)
+        else:
+            report("stopped", snapshot=snapshot)
+        return True
+
+    def cancelled():
+        return (folder / "stop").exists() or not handles.alive(parent)
+
+    def finish_cancel():
+        if owns_device:
+            return 0 if stop() else 1
+        report("cancelled", persist=False)
+        return 0
+
+    def confirm_install():
+        approval = os.environ.get(INSTALL_APPROVAL_ENV)
+        if not approval:
+            raise DeviceError("DD 驱动安装确认通道未初始化。")
+        if not report("confirm_install", persist=False):
+            raise DeviceError("无法请求 DD 驱动安装确认。")
+        while not cancelled():
+            try:
+                supplied = (folder / "install").read_text(encoding="ascii")
+            except (FileNotFoundError, UnicodeError):
+                supplied = ""
+            if secrets.compare_digest(supplied, approval):
                 return True
-            except RestartRequired as exc:
-                details = {"error": str(exc), "cleanup_ok": False, **context}
-                try:
-                    details["snapshot"] = controller.backend.snapshot()
-                except Exception as snapshot_exc:
-                    details["snapshot_error"] = str(snapshot_exc)
-                report("restart_required", **details)
-                return False
-            except Exception as exc:
-                error = str(exc)
-                report("stopping", error=error, **context)
-                time.sleep(.5 * (attempt + 1))
-        report("failed", error="DD 驱动停用未完成：" + error, cleanup_ok=False, **context)
+            time.sleep(.1)
         return False
+
+    def before_install():
+        nonlocal owns_device
+        if cancelled():
+            return False
+        if not report("installing", persist=False):
+            raise DeviceError("无法报告 DD 驱动安装状态。")
+        owns_device = True
+        return True
 
     try:
         parent = handles.open_process(parent_pid)
@@ -150,13 +210,29 @@ def run_guardian(parent_pid, parent_birth, folder, report_path):
             raise DeviceError("助手进程已退出，未启用 DD 驱动。")
         mutex = handles.acquire()
         controller = DDDeviceController()
-        owns_device = True  # Also roll back a partially failed start.
-        if (folder / "stop").exists() or not handles.alive(parent):
-            return 0 if stop() else 1
-        snapshot = controller.start()
+        if cancelled():
+            return finish_cancel()
+        if driver_folder is not None:
+            from dd_install import ensure_dd_driver
+            try:
+                installed = ensure_dd_driver(driver_folder, confirm_install, locked_handles=handles,
+                                             before_install=before_install)
+            except InstallationRestartRequired as exc:
+                report("install_restart_required", error=str(exc))
+                return 1
+            if not installed:
+                return finish_cancel()
+        if not report("starting", persist=False):
+            raise DeviceError("无法报告 DD 驱动启动状态。")
+        snapshot = controller.preflight()
+        if cancelled():
+            return finish_cancel()
+        # Read-only preflight can reject the start without another PnP action.
+        owns_device = True
+        snapshot = controller.start(snapshot)
         if not report("ready", snapshot=snapshot):
             raise DeviceError("无法向助手报告 DD 启动状态，监护进程将停用设备。")
-        while handles.alive(parent) and not (folder / "stop").exists():
+        while not cancelled():
             time.sleep(.1)
         return 0 if stop() else 1
     except Exception as exc:
@@ -166,7 +242,9 @@ def run_guardian(parent_pid, parent_birth, folder, report_path):
             # instead of replacing it with the original startup failure.
             stop(startup_error=error)
         else:
-            report("failed", error=error, cleanup_ok=True)
+            phase = "restart_required" if isinstance(exc, RestartRequired) else "failed"
+            details = {"snapshot": exc.snapshot} if isinstance(exc, RestartRequired) and exc.snapshot is not None else {}
+            report(phase, error=error, cleanup_ok=phase != "restart_required", **details)
         return 1
     finally:
         if mutex:
@@ -191,7 +269,7 @@ def _parent_exists(pid, birth):
 
 
 def cleanup_session(folder):
-    for name in ("state.json", "state.tmp", "stop"):
+    for name in ("state.json", "state.tmp", "stop", "install"):
         try:
             (folder / name).unlink(missing_ok=True)
         except OSError:
@@ -203,50 +281,107 @@ def cleanup_session(folder):
 
 
 class DDDriverSession:
-    def __init__(self, entry_path, report_path):
+    def __init__(self, entry_path, report_path, driver_folder=None):
         self.entry_path, self.report_path = Path(entry_path), Path(report_path)
+        self.driver_folder = driver_folder
         self.process = None
         self.folder = None
         self.finished = False
         self.error = ""
         self.error_type = DeviceError
         self.stop_requested = False
+        self.install_requested = False
+        self._install_approval = None
+        self.start_deadline = 0.0
+        self.start_timeout = 45
+        self._state_read_unavailable_since = None
 
-    def start(self, timeout=45):
+    def begin(self, timeout=45):
+        """Spawn once. The GUI polls startup without waiting on native device calls."""
+        if self.process is not None or self.finished:
+            raise DeviceError("DD 监护会话已经使用。")
         self.folder = Path(tempfile.mkdtemp(prefix="yanzi-dd-"))
-        handles = ProcessHandles()
-        parent = handles.open_process(os.getpid())
         try:
-            birth = handles.birth(parent)
-        finally:
-            handles.close(parent)
-        command = [sys.executable]
-        if not getattr(sys, "frozen", False):
-            command += [str(self.entry_path)]
-        command += ["--dd-guardian", str(os.getpid()), str(birth), str(self.folder), str(self.report_path)]
-        env = os.environ.copy()
-        # An independent extraction survives a crashed one-file parent.
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        try:
+            handles = ProcessHandles()
+            parent = handles.open_process(os.getpid())
+            try:
+                birth = handles.birth(parent)
+            finally:
+                handles.close(parent)
+            command = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                command += [str(self.entry_path)]
+            command += ["--dd-guardian", str(os.getpid()), str(birth), str(self.folder), str(self.report_path)]
+            if self.driver_folder is not None:
+                command.append(str(self.driver_folder))
+            env = os.environ.copy()
+            if self.driver_folder is not None:
+                self._install_approval = secrets.token_hex(32)
+                env[INSTALL_APPROVAL_ENV] = self._install_approval
+            # An independent extraction survives a crashed one-file parent.
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             self.process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             creationflags=subprocess.CREATE_NO_WINDOW)
         except Exception:
             cleanup_session(self.folder)
             raise
-        deadline = time.monotonic() + timeout
-        while True:
+        self.start_timeout = timeout
+        self.start_deadline = time.monotonic() + timeout
+
+    def poll_startup(self):
+        if self.process is None:
+            raise DeviceError("尚未启动 DD 监护进程。")
+        exited = self.process.poll() is not None
+        try:
             state = read_state(self.folder / "state.json")
-            if self.process.poll() is not None:
-                self.error = state.get("error") or "DD 监护进程未能启动。"
-                cleanup_session(self.folder)
-                raise DeviceError(self.error)
+        except DeviceError as exc:
+            cause = exc.__cause__
+            if not exited and getattr(cause, "winerror", None) in (5, 32):
+                now = time.monotonic()
+                if self._state_read_unavailable_since is None:
+                    self._state_read_unavailable_since = now
+                # The writer can temporarily own the name during replacement.
+                # Continue normal polling, but surface a persistent access failure.
+                if now < self.start_deadline and now - self._state_read_unavailable_since < .15:
+                    return {}
+            raise
+        self._state_read_unavailable_since = None
+        phase = state.get("phase")
+        if exited:
+            self.finished = True
+            cleanup_session(self.folder)
+            if phase == "cancelled":
+                return state
+            self.error = state.get("error") or "DD 监护进程未能启动。"
+            self.error_type = TERMINAL_ERROR_TYPES.get(str(phase), DeviceError)
+            if self.error_type is RestartRequired:
+                raise RestartRequired(self.error, snapshot=state.get("snapshot"))
+            raise self.error_type(self.error)
+        if phase in ("confirm_install", "installing"):
+            self.start_deadline = time.monotonic() + self.start_timeout
+        elif phase not in ("ready", "stopping") and time.monotonic() >= self.start_deadline:
+            # Do not kill a guardian while it may own an enabled device.
+            self.request_stop()
+            raise DeviceError("等待 DD 设备启动超时，监护进程将继续完成清理。")
+        return state
+
+    def approve_install(self):
+        if self._install_approval is None or self.stop_requested:
+            raise DeviceError("DD 驱动安装确认已失效。")
+        (self.folder / "install").write_text(self._install_approval, encoding="ascii")
+        self.install_requested = True
+
+    def start(self, timeout=45):
+        """Blocking startup for the explicit lifecycle check."""
+        self.begin(timeout)
+        while True:
+            state = self.poll_startup()
             if state.get("phase") == "ready":
                 return state
-            if time.monotonic() >= deadline:
-                # Do not kill a guardian that might own an enabled device.
+            if state.get("phase") in ("cancelled", "confirm_install"):
                 self.request_stop()
-                raise DeviceError("等待 DD 设备启动超时，监护进程将继续完成清理。")
+                raise DeviceError("DD 驱动启动已取消。")
             time.sleep(.05)
 
     def request_stop(self):
@@ -261,7 +396,7 @@ class DDDriverSession:
             self.stop_requested = True
 
     def close(self):
-        """Nonblocking: False while cleaning, True when verified, error on failure."""
+        """Nonblocking: False while cleaning, True when no DD cleanup remains."""
         if self.finished:
             if self.error:
                 raise self.error_type(self.error)
@@ -274,9 +409,12 @@ class DDDriverSession:
             return False
         state = read_state(self.folder / "state.json")
         self.finished = True
-        if self.process.returncode != 0 or state.get("phase") != "stopped":
+        phase = state.get("phase")
+        verified = ((self.process.returncode == 0 and phase in ("stopped", "cancelled"))
+                    or (phase == "failed" and state.get("cleanup_ok") is True))
+        if not verified:
             self.error = state.get("error") or "未能确认 DD 驱动已经停止，请查看 dd-driver-status.json。"
-            self.error_type = RestartRequired if state.get("phase") == "restart_required" else DeviceError
+            self.error_type = TERMINAL_ERROR_TYPES.get(str(phase), DeviceError)
         cleanup_session(self.folder)
         if self.error:
             raise self.error_type(self.error)

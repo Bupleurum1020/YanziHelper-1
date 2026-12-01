@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import time
 import _winapi
 
-from dd_device import DeviceError, WindowsDDDevice, _signature
+from dd_device import DeviceError, InstallationRestartRequired, WindowsDDDevice, _signature
 from dd_lifecycle import ProcessHandles
 
 
@@ -92,7 +92,7 @@ def _install(kernel, directory):
         return process.wait()
 
 
-def ensure_dd_driver(directory, confirm):
+def ensure_dd_driver(directory, confirm, *, locked_handles=None, before_install=None):
     """Skip setup for an installed device or a package without an installer."""
     if not directory.exists():
         return True
@@ -101,8 +101,8 @@ def ensure_dd_driver(directory, confirm):
         return True
     # Reuse the device guardian's lock while installing, so no concurrent
     # assistant can install or manage the same device during setup.
-    handles = ProcessHandles()
-    mutex = handles.acquire()
+    handles = locked_handles if locked_handles is not None else ProcessHandles()
+    mutex = None if locked_handles is not None else handles.acquire()
     try:
         if backend.devices():
             return True
@@ -112,9 +112,11 @@ def ensure_dd_driver(directory, confirm):
         with TemporaryDirectory(prefix="yanzi-dd-install-") as folder:
             staging = Path(folder)
             with _stage_verified_driver(directory, staging):
+                if before_install is not None and not before_install():
+                    return False
                 code = _install(handles.dll, staging)
             if code in (1641, 3010):
-                raise DeviceError("DD 驱动安装需要重启电脑。请保存工作，重启后再打开妍姿助手。")
+                raise InstallationRestartRequired("DD 驱动安装需要重启电脑。请保存工作，重启后再启用助手。")
             for _ in range(20):
                 if backend.devices():
                     return True
@@ -124,4 +126,5 @@ def ensure_dd_driver(directory, confirm):
         raise DeviceError(f"安装后未检测到 DD HID 63340 设备（安装程序退出码：{code}）。"
                           "请检查安装结果，再重新打开妍姿助手。")
     finally:
-        handles.release(mutex)
+        if mutex is not None:
+            handles.release(mutex)

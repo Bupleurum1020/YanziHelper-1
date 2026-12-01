@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import dd_lifecycle as lifecycle
-from dd_device import DeviceError, RestartRequired
+from dd_install import InstallationRestartRequired
+from dd_device import DDDeviceController, DeviceError, RestartRequired
 
 
 class GuardianTests(unittest.TestCase):
@@ -15,17 +16,18 @@ class GuardianTests(unittest.TestCase):
         self.report = self.folder / "report.json"
         self.handles = MagicMock()
         self.handles.birth.return_value = 99
-        self.handles.alive.side_effect = [True, True, False]
+        self.handles.alive.side_effect = [True, True, True, False]
         self.controller = MagicMock()
         self.controller.start.return_value = {"service_state": 4}
         self.controller.stop.return_value = {"service_state": 1}
+        self.controller.backend.snapshot.return_value = {"service_state": 4}
 
-    def run_guardian(self):
+    def run_guardian(self, *options):
         with patch.object(lifecycle, "ProcessHandles", return_value=self.handles), \
                 patch.object(lifecycle, "DDDeviceController", return_value=self.controller), \
                 patch.object(lifecycle, "_parent_exists", return_value=True), \
                 patch.object(lifecycle.time, "sleep"):
-            return lifecycle.run_guardian(123, 99, self.folder, self.report)
+            return lifecycle.run_guardian(123, 99, self.folder, self.report, *options)
 
     def test_parent_death_stops_driver_and_releases_exclusive_lock(self):
         self.assertEqual(self.run_guardian(), 0)
@@ -56,17 +58,83 @@ class GuardianTests(unittest.TestCase):
         self.assertEqual(state["phase"], "failed")
         self.assertTrue(state["cleanup_ok"])
 
-    def test_stop_failure_reports_failure_after_bounded_retries(self):
+    def test_stop_failure_reports_failure_without_retrying_native_disable(self):
         self.controller.stop.side_effect = DeviceError("needs reboot")
         self.assertEqual(self.run_guardian(), 1)
-        self.assertEqual(self.controller.stop.call_count, 3)
+        self.controller.stop.assert_called_once()
         self.assertEqual(lifecycle.read_state(self.report)["phase"], "failed")
 
     def test_canceled_start_does_not_enable_device(self):
         (self.folder / "stop").touch()
         self.assertEqual(self.run_guardian(), 0)
         self.controller.start.assert_not_called()
-        self.controller.stop.assert_called_once()
+        self.controller.stop.assert_not_called()
+        self.assertEqual(lifecycle.read_state(self.folder / "state.json")["phase"], "cancelled")
+
+    def test_cancel_during_read_only_preflight_does_not_start_or_stop(self):
+        self.controller.preflight.side_effect = lambda: (self.folder / "stop").touch()
+        self.assertEqual(self.run_guardian(), 0)
+        self.controller.start.assert_not_called()
+        self.controller.stop.assert_not_called()
+
+    def test_pending_disable_reports_single_preflight_snapshot_without_device_mutation(self):
+        observed = {
+            "service": "ddhid63340", "service_state": 4,
+            "devices": [{"instance": r"ROOT\HIDCLASS\0000", "started": True, "problem": 0,
+                         "configured_disabled": True, "devnode_status": 25165835, "config_flags": 1}],
+        }
+        self.controller.backend.snapshot.side_effect = [observed]
+        self.controller.preflight.side_effect = DDDeviceController(self.controller.backend).preflight
+        self.assertEqual(self.run_guardian(), 1)
+        self.controller.backend.snapshot.assert_called_once_with()
+        self.controller.start.assert_not_called()
+        self.controller.stop.assert_not_called()
+        for path in (self.report, self.folder / "state.json"):
+            state = lifecycle.read_state(path)
+            self.assertEqual(state["phase"], "restart_required")
+            self.assertFalse(state["cleanup_ok"])
+            self.assertEqual(state["snapshot"], observed)
+
+        session = lifecycle.DDDriverSession("entry.py", self.report)
+        session.folder = self.folder
+        session.process = MagicMock(returncode=1)
+        session.process.poll.return_value = 1
+        with self.assertRaises(RestartRequired) as raised:
+            session.poll_startup()
+        self.assertEqual(raised.exception.snapshot, observed)
+        self.assertEqual(lifecycle.read_state(self.report)["snapshot"], observed)
+
+    def test_install_requested_restart_has_own_terminal_state_and_no_pnp(self):
+        (self.folder / "install").write_text("accepted-test-token", encoding="ascii")
+        self.handles.alive.side_effect = None
+        self.handles.alive.return_value = True
+
+        def install(directory, confirm, *, locked_handles, before_install):
+            self.assertIs(locked_handles, self.handles)
+            self.assertTrue(confirm())
+            self.assertTrue(before_install())
+            raise InstallationRestartRequired("installer requests restart")
+
+        with patch("dd_install.ensure_dd_driver", side_effect=install), \
+                patch.dict(lifecycle.os.environ, {lifecycle.INSTALL_APPROVAL_ENV: "accepted-test-token"}):
+            self.assertEqual(self.run_guardian(self.folder / "driver"), 1)
+        self.controller.start.assert_not_called()
+        self.controller.stop.assert_not_called()
+        self.assertEqual(lifecycle.read_state(self.report)["phase"], "install_restart_required")
+
+    def test_cancelled_install_ignores_approval_file_without_session_token(self):
+        (self.folder / "install").write_text("wrong-token", encoding="ascii")
+
+        def install(directory, confirm, *, locked_handles, before_install):
+            self.assertFalse(confirm())
+            return False
+
+        with patch("dd_install.ensure_dd_driver", side_effect=install), \
+                patch.dict(lifecycle.os.environ, {lifecycle.INSTALL_APPROVAL_ENV: "accepted-test-token"}):
+            self.assertEqual(self.run_guardian(self.folder / "driver"), 0)
+        self.controller.start.assert_not_called()
+        self.controller.stop.assert_not_called()
+        self.assertEqual(lifecycle.read_state(self.folder / "state.json")["phase"], "cancelled")
 
     def test_reboot_required_is_reported_once_without_retry_loop(self):
         self.controller.stop.side_effect = RestartRequired("reboot")
@@ -95,7 +163,7 @@ class GuardianTests(unittest.TestCase):
         write_state = lifecycle.write_state
 
         def write(path, **state):
-            if path == self.folder / "state.json":
+            if path == self.folder / "state.json" and state["phase"] != "starting":
                 raise OSError("session directory disappeared")
             write_state(path, **state)
 
@@ -107,11 +175,18 @@ class GuardianTests(unittest.TestCase):
         self.assertTrue(state["cleanup_ok"])
         self.assertEqual(state["snapshot"], {"service_state": 1})
 
-    def test_all_report_writes_failing_does_not_interrupt_stop_retries(self):
-        self.controller.stop.side_effect = [DeviceError("temporarily busy"), {"service_state": 1}]
-        with patch.object(lifecycle, "write_state", side_effect=OSError("disk full")):
+    def test_all_report_writes_failing_after_start_does_not_prevent_one_cleanup(self):
+        write_state = lifecycle.write_state
+
+        def write(path, **state):
+            if state["phase"] != "starting":
+                raise OSError("disk full")
+            write_state(path, **state)
+
+        self.controller.stop.side_effect = DeviceError("temporarily busy")
+        with patch.object(lifecycle, "write_state", side_effect=write):
             self.assertEqual(self.run_guardian(), 1)
-        self.assertEqual(self.controller.stop.call_count, 2)
+        self.controller.stop.assert_called_once()
         self.handles.release.assert_called_once()
 
     def test_failed_final_ipc_write_does_not_produce_a_verified_stopped_state(self):
@@ -147,6 +222,85 @@ class GuardianTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_state_reader_shares_file_access_with_the_writer(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            lifecycle.write_state(path, phase="installing")
+            with patch.object(lifecycle._winapi, "CreateFile", wraps=lifecycle._winapi.CreateFile) as open_file:
+                self.assertEqual(lifecycle.read_state(path)["phase"], "installing")
+            open_file.assert_called_once_with(str(path), lifecycle._winapi.GENERIC_READ, 0x7,
+                                              0, lifecycle._winapi.OPEN_EXISTING, 0, 0)
+
+    def test_poll_startup_only_defers_transient_windows_state_access_failure(self):
+        with TemporaryDirectory() as tmp:
+            session = lifecycle.DDDriverSession("entry.py", Path(tmp) / "report.json")
+            session.folder = Path(tmp)
+            session.process = MagicMock()
+            session.process.poll.return_value = None
+            session.start_deadline = 45
+            conflict = PermissionError("sharing violation")
+            conflict.winerror = 32
+            with patch.object(lifecycle, "_read_state_text", side_effect=conflict), \
+                    patch.object(lifecycle.time, "monotonic", side_effect=[1, 1.2]):
+                self.assertEqual(session.poll_startup(), {})
+                with self.assertRaisesRegex(DeviceError, "读取 DD 监护状态失败"):
+                    session.poll_startup()
+            self.assertFalse(session.stop_requested)
+            self.assertFalse((session.folder / "stop").exists())
+
+    def test_state_replacement_retries_a_brief_windows_sharing_conflict(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            lifecycle.write_state(path, phase="installing")
+            replace = lifecycle.os.replace
+            attempts = 0
+
+            def replace_when_available(source, target):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise PermissionError("reader is using state.json")
+                replace(source, target)
+
+            with patch.object(lifecycle.os, "replace", side_effect=replace_when_available), \
+                    patch.object(lifecycle.time, "sleep") as wait:
+                lifecycle.write_state(path, phase="ready")
+            self.assertEqual(attempts, 2)
+            wait.assert_called_once_with(.01)
+            self.assertEqual(lifecycle.read_state(path)["phase"], "ready")
+
+    def test_begin_returns_before_device_ready_and_approval_is_session_specific(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            session = lifecycle.DDDriverSession("entry.py", folder / "report.json", folder / "driver")
+            process = MagicMock()
+            process.poll.return_value = None
+            with patch.object(lifecycle.tempfile, "mkdtemp", return_value=tmp), \
+                    patch.object(lifecycle, "ProcessHandles"), \
+                    patch.object(lifecycle.subprocess, "Popen", return_value=process) as launch:
+                session.begin()
+                process.poll.assert_not_called()
+                with self.assertRaises(DeviceError):
+                    session.begin()
+                launch.assert_called_once()
+                env = launch.call_args.kwargs["env"]
+                self.assertEqual(launch.call_args.args[0][-1], str(folder / "driver"))
+            self.assertEqual(session.poll_startup(), {})
+            lifecycle.write_state(folder / "state.json", phase="confirm_install")
+            self.assertEqual(session.poll_startup()["phase"], "confirm_install")
+            self.assertFalse((folder / "install").exists())
+            session.approve_install()
+            self.assertEqual((folder / "install").read_text(), env[lifecycle.INSTALL_APPROVAL_ENV])
+
+    def test_closing_after_rolled_back_start_does_not_report_unverified_stop(self):
+        with TemporaryDirectory() as tmp:
+            session = lifecycle.DDDriverSession("entry.py", Path(tmp) / "report.json")
+            session.folder = Path(tmp)
+            lifecycle.write_state(session.folder / "state.json", phase="failed", cleanup_ok=True)
+            session.process = MagicMock(returncode=1)
+            session.process.poll.return_value = 1
+            self.assertTrue(session.close())
+
     def test_state_read_permission_failure_is_reported_without_confirming_shutdown(self):
         for operation in ("close", "check_alive"):
             with self.subTest(operation=operation), TemporaryDirectory() as tmp:
@@ -156,7 +310,7 @@ class SessionTests(unittest.TestCase):
                 lifecycle.write_state(state_path, phase="stopped")
                 session.process = MagicMock(returncode=0)
                 session.process.poll.return_value = 0
-                with patch.object(Path, "read_text", side_effect=PermissionError("read denied")):
+                with patch.object(lifecycle, "_read_state_text", side_effect=PermissionError("read denied")):
                     with self.assertRaisesRegex(DeviceError, "读取 DD 监护状态失败") as raised:
                         getattr(session, operation)()
                 self.assertIsInstance(raised.exception.__cause__, PermissionError)
@@ -172,7 +326,7 @@ class SessionTests(unittest.TestCase):
             with patch.object(lifecycle.tempfile, "mkdtemp", return_value=tmp), \
                     patch.object(lifecycle, "ProcessHandles"), \
                     patch.object(lifecycle.subprocess, "Popen", return_value=process), \
-                    patch.object(Path, "read_text", side_effect=PermissionError("read denied")):
+                    patch.object(lifecycle, "_read_state_text", side_effect=PermissionError("read denied")):
                 with self.assertRaisesRegex(DeviceError, "读取 DD 监护状态失败"):
                     session.start()
             self.assertFalse(session.finished)

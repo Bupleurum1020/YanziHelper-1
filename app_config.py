@@ -8,6 +8,11 @@ from pathlib import Path
 
 KEY_OPTIONS = ["", *list("abcdefghijklmnopqrstuvwxyz"), *list("1234567890"),
                *(f"f{i}" for i in range(1, 13)), *(f"num{i}" for i in range(10)), "tab", "space"]
+MOUSE_KEY_LABELS = {
+    "x1": "侧键 X1", "x2": "侧键 X2",
+    "wheel_up": "滚轮向上", "wheel_down": "滚轮向下",
+}
+_MOUSE_KEYS_BY_LABEL = {label.lower(): key for key, label in MOUSE_KEY_LABELS.items()}
 SKILLS = (("上元点鬟", "sy"), ("翔鸾舞柳", "xl"), ("回雪飘摇", "hx"),
           ("风袖低昂", "fx"), ("王母挥袂", "wm"), ("婆罗门", "bl"))
 TARGET_MODES = {"none": "助手不选人", "lowest": "选血低", "ally": "选盟友"}
@@ -27,6 +32,7 @@ KEY_FIELDS = ("toggle", "overlay_toggle", *(f"{prefix}{n}" for _, prefix in SKIL
 TRIGGER_LABELS = {"overlay_toggle": "切换助手选人", "toggle": "总开关", "sy1": "上元普通键", "xl1": "翔舞普通键",
                   "sy_low": "上元最低血量键", "xl_low": "翔舞最低血量键",
                   "wm1": "王母普通键", "fx1": "风袖普通键", "bl1": "婆罗门普通键"}
+MOUSE_TRIGGER_FIELDS = frozenset((*TRIGGER_LABELS, "ft_toggle", "ft_begin", "ft_confirm", "ft_cw_begin"))
 
 FEITIAN_GROUPS = (
     (("ft_toggle", "刷血总开关", "f3"), ("ft_begin", "非橙武爆发", "f4"),
@@ -60,7 +66,17 @@ def cw_finisher(cfg):
 
 
 def normalize_key(key: str) -> str:
-    return (key or "").strip().lower()
+    key = (key or "").strip().lower()
+    return _MOUSE_KEYS_BY_LABEL.get(key, key)
+
+
+def key_options(field: str) -> tuple[str, ...]:
+    return (*KEY_OPTIONS, *MOUSE_KEY_LABELS) if field in MOUSE_TRIGGER_FIELDS else tuple(KEY_OPTIONS)
+
+
+def key_label(key: str) -> str:
+    key = normalize_key(key)
+    return MOUSE_KEY_LABELS.get(key, key.upper())
 
 
 def read_config_file(path: Path) -> dict[str, str]:
@@ -119,21 +135,26 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
     for group in FEITIAN_GROUPS:
         for field, label, _ in group:
             key = cfg[field] = normalize_key(cfg[field])
+            if key not in key_options(field):
+                raise ValueError(f"请选择有效的飞天承华{label}按键。")
             if macro_mode and group in FEITIAN_GROUPS[2:] and field != "ft_self":
                 continue
-            if not key or key not in KEY_OPTIONS:
+            if not key:
                 raise ValueError(f"请设置飞天承华的{label}按键。")
             if key in used_feitian:
                 raise ValueError(f"飞天承华：{label}与{used_feitian[key]}不能使用同一个按键。")
             used_feitian[key] = label
     optional = (("ft_plant", "迷仙引梦"), *CW_FIELDS, ("overlay_toggle", "切换助手选人"))
+    cfg["ft_macro_key"] = normalize_key(cfg["ft_macro_key"])
+    if cfg["ft_macro_key"] not in KEY_OPTIONS:
+        raise ValueError("请选择有效的游戏内爆发宏快捷键。")
     if macro_mode:
-        if not normalize_key(cfg["ft_macro_key"]):
+        if not cfg["ft_macro_key"]:
             raise ValueError("请设置游戏内爆发宏快捷键。")
         optional += (("ft_macro_key", "游戏内爆发宏"),)
     for field, label in optional:
         key = cfg[field] = normalize_key(cfg[field])
-        if key not in KEY_OPTIONS:
+        if key not in key_options(field):
             raise ValueError(f"请选择有效的{label}快捷键。")
         if key in used_feitian:
             raise ValueError(f"{label}与{used_feitian[key]}不能使用同一个按键。")
@@ -143,8 +164,8 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
         raise ValueError("设置橙武爆发触发键后，请同时绑定橙武特效和圣手织天。")
     for field in KEY_FIELDS:
         cfg[field] = normalize_key(cfg[field])
-        if cfg[field] not in KEY_OPTIONS:
-            raise ValueError(f"不支持的按键：{cfg[field]}")
+        if cfg[field] not in key_options(field):
+            raise ValueError(f"不支持的按键：{key_label(cfg[field])}")
     if not cfg["toggle"]:
         raise ValueError("请设置总开关键。")
     for field, label, minimum, maximum in (("ft_loop_ms", "刷血按键间隔(ms)", 10, 60000),
@@ -175,7 +196,7 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
         if not key:
             continue
         if key in used:
-            raise ValueError(f"{label}与{used[key]}不能使用同一个按键（{key.upper()}）。")
+            raise ValueError(f"{label}与{used[key]}不能使用同一个按键（{key_label(key)}）。")
         used[key] = label
     if cfg["hx1"] and cfg["hx1"] in used:
         raise ValueError(f"{used[cfg['hx1']]}不能占用回雪普通键（{cfg['hx1'].upper()}）。")
