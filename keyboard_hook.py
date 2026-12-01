@@ -18,6 +18,8 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_QUIT = 0x0012
+LLKHF_ALTDOWN = 0x20
+MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, left/right Win
 LLKHF_EXTENDED = 0x01
 LLKHF_INJECTED = 0x10
 LLKHF_LOWER_IL_INJECTED = 0x02
@@ -90,7 +92,7 @@ class HookState:
 
     def transition(
         self, key: str, down: bool, injected: bool = False,
-        *, physical_key: tuple[int, bool] | None = None,
+        *, physical_key: tuple[int, bool] | None = None, modified: bool = False,
     ) -> tuple[bool, tuple[tuple[str, str], ...]]:
         # Yukki / ssyb [KEY-02]: a physical hold keeps its first-down decision.
         key = _normalize(key)
@@ -101,6 +103,9 @@ class HookState:
             held = self.held.get(identity)
             if held is not None:
                 return held.suppressed, ()
+            if modified:
+                self.seed_held(key, physical_key)
+                return False, ()
             toggle = bool(self.toggle) and key == self.toggle
             suppressed = toggle or (self.enabled and key in self.suppressed)
             watched = toggle or (self.enabled and (key in self.suppressed or key in self.watched))
@@ -300,10 +305,14 @@ class KeyboardHook:
                 scan = int(event.scanCode)
                 physical_key = (scan, bool(event.flags & LLKHF_EXTENDED)) if scan else None
                 if not injected and (key or physical_key is not None):
+                    down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                    modified = down and bool(key) and (
+                        bool(event.flags & LLKHF_ALTDOWN) or
+                        any(backend.user32.GetAsyncKeyState(vk) & 0x8000 for vk in MODIFIER_VKS)
+                    )
                     with self._state_lock:
                         suppress, events = self._state.transition(
-                            key, w_param in (WM_KEYDOWN, WM_SYSKEYDOWN),
-                            physical_key=physical_key,
+                            key, down, physical_key=physical_key, modified=modified,
                         )
                         for queued in events:
                             self._emit(queued)

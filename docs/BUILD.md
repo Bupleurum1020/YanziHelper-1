@@ -33,7 +33,7 @@ $pythonExe = '.\.venv\Scripts\python.exe'
 .\build_release.ps1 -PythonExe $pythonExe
 ```
 
-构建脚本先校验配置、运行单元测试，再打包 EXE 并执行模拟自检。通过后会更新 `release/` 和 `YanziHelper-新版.zip`。构建优先使用根目录的 `config.ini`，也可在只有 `config.example.ini` 的情况下构建。已有的 `release/config.ini` 会作为发行包配置保留。标准包适用于已装好匹配驱动的电脑。
+构建脚本先校验配置、运行单元测试，再打包 EXE 并执行模拟自检。通过后会更新 `release/` 和 `YanziHelper-新版.zip`。构建使用公开的 `config.example.ini` 模板。两个 ZIP 都排除 `config.ini`，已有的 `release/config.ini` 仅保存在本地。标准包适用于已装好匹配驱动的电脑。
 
 ## 构建精简含驱动包
 

@@ -29,6 +29,18 @@ class AppConfigTests(unittest.TestCase):
         }
         return validate_config(data)
 
+    def test_independent_target_slots(self):
+        keys = {"none": [], "ally": ["f6"], "lowest": ["f5"]}
+        for before, pre in keys.items():
+            for after, post in keys.items():
+                with self.subTest(before=before, after=after):
+                    cfg = self.configured(target_before=before, target_after=after)
+                    for prefix in ("sy", "xl", "wm", "fx", "bl"):
+                        skill = cfg[f"{prefix}2"]
+                        steps, repeat, _ = action_for(cfg, cfg[f"{prefix}1"])
+                        self.assertEqual(repeat, prefix in ("sy", "xl"))
+                        self.assertEqual([key for key, _ in steps], pre + [skill] + post + ["f11"])
+
     def test_legacy_file_gains_optional_defaults_without_changing_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "legacy.ini"
@@ -44,12 +56,12 @@ class AppConfigTests(unittest.TestCase):
         self.assertEqual((cfg["toggle"], cfg["sy1"], cfg["xl1"]), ("f4", "a", "s"))
         self.assertEqual((cfg["sy_low"], cfg["xl_low"], cfg["target_mode"]), ("", "", "none"))
         self.assertEqual(cfg["ally_hx_low"], "0")
-        self.assertEqual(cfg["low_timing"], "before_hot")
+        self.assertNotIn("low_timing", cfg)
         self.assertEqual(action_for(cfg, "a"), ((("f10", 0.0), ("f11", 0.06)), True, 1.4))
         self.assertEqual(action_for(cfg, "s"), ((("f9", 0.0), ("f11", 0.06)), True, 1.4))
 
     def test_config_write_read_roundtrip_preserves_all_new_controls(self):
-        cfg = self.configured(target_mode="ally", ally_hx_low="1", low_timing="before_hx", loop_interval_s="1.7")
+        cfg = self.configured(target_mode="ally", ally_hx_low="1", loop_interval_s="1.7")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.ini"
             path.write_text("old contents", encoding="utf-8")
@@ -83,25 +95,15 @@ class AppConfigTests(unittest.TestCase):
                     cfg = self.configured(target_mode=mode)
                     self.assertEqual(action_for(cfg, trigger), (expected, True, 1.2))
 
-    def test_later_timing_selects_once_at_hx_for_ordinary_lowest_and_dedicated_keys(self):
-        for mode in ("none", "lowest", "ally"):
-            cfg = self.configured(target_mode=mode, low_timing="before_hx", ally_hx_low="1",
-                                  loop_interval_s="1.6")
-            for ordinary, dedicated, output in (("e", "t", "f10"), ("3", "y", "f9")):
-                triggers = (ordinary, dedicated) if mode == "lowest" else (dedicated,)
-                for trigger in triggers:
-                    with self.subTest(mode=mode, trigger=trigger):
-                        self.assertEqual(action_for(cfg, trigger),
-                                         (((output, 0), ("f5", 0.04), ("f11", 0.07)), True, 1.6))
-
-    def test_timing_preserves_ordinary_manual_and_ally_targeting(self):
-        for mode in ("none", "ally"):
-            for checkbox in ("0", "1"):
-                early = self.configured(target_mode=mode, low_timing="before_hot", ally_hx_low=checkbox)
-                late = self.configured(target_mode=mode, low_timing="before_hx", ally_hx_low=checkbox)
-                for trigger in ("e", "3"):
-                    with self.subTest(mode=mode, ally_hx_low=checkbox, trigger=trigger):
-                        self.assertEqual(action_for(early, trigger), action_for(late, trigger))
+    def test_legacy_timing_is_migrated_only_for_ordinary_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.ini"
+            path.write_text("[SETTINGS]\ntarget_mode=lowest\nlow_timing=before_hx\n"
+                            "target_low_key=f5\nsy_low=t\nxl_low=y\n", encoding="utf-8")
+            cfg = validate_config(read_config_file(path))
+        for ordinary, dedicated, output in (("e", "t", "f10"), ("3", "y", "f9")):
+            self.assertEqual([k for k, _ in action_for(cfg, ordinary)[0]], [output, "f5", "f11"])
+            self.assertEqual([k for k, _ in action_for(cfg, dedicated)[0]], ["f5", output, "f11"])
 
     def test_ally_hot_can_switch_to_lowest_before_hx(self):
         cfg = self.configured(target_mode="ally", ally_hx_low="1")
@@ -130,32 +132,37 @@ class AppConfigTests(unittest.TestCase):
                 checked = self.configured(target_mode=mode, ally_hx_low="1")
                 self.assertEqual(action_for(unchecked, "e"), action_for(checked, "e"))
 
-    def test_other_skills_retain_original_key_and_only_append_hx(self):
+    def test_other_skills_send_second_binding_then_hx_once(self):
         for mode in ("none", "lowest", "ally"):
             cfg = self.configured(target_mode=mode, ally_hx_low="1")
             suppressed, watched = hotkey_sets(cfg)
-            for trigger in ("r", "2", "b"):
+            for trigger, output in (("r", "f8"), ("2", "f7"), ("b", "f12")):
                 with self.subTest(mode=mode, trigger=trigger):
-                    self.assertNotIn(trigger, suppressed)
-                    self.assertIn(trigger, watched)
-                    self.assertEqual(action_for(cfg, trigger), ((("f11", 0.04),), False, 1.2))
+                    self.assertIn(trigger, suppressed)
+                    self.assertNotIn(trigger, watched)
+                    expected = {
+                        "none": ((output, 0), ("f11", 0.04)),
+                        "lowest": (("f5", 0), (output, 0.07), ("f11", 0.04)),
+                        "ally": (("f6", 0), (output, 0.07), ("f5", 0.04), ("f11", 0.07)),
+                    }
+                    self.assertEqual(action_for(cfg, trigger), (expected[mode], False, 1.2))
             # Direct 回雪 remains entirely under the game's own bindings.
             for trigger in ("q", "f11"):
                 self.assertNotIn(trigger, suppressed | watched)
                 self.assertIsNone(action_for(cfg, trigger))
 
-    def test_only_hot_triggers_are_suppressed(self):
+    def test_all_configured_skill_triggers_are_suppressed(self):
         cfg = self.configured(target_mode="ally", ally_hx_low="1")
         suppressed, watched = hotkey_sets(cfg)
-        self.assertEqual(suppressed, {"e", "3", "t", "y"})
-        self.assertEqual(watched, {"r", "2", "b"})
+        self.assertEqual(suppressed, {"e", "3", "t", "y", "r", "2", "b"})
+        self.assertEqual(watched, set())
         for trigger in ("", "f5", "f6", "f8", "f7", "f12", "z"):
             with self.subTest(trigger=trigger):
                 self.assertIsNone(action_for(cfg, trigger))
 
     def test_default_blank_new_triggers_preserve_legacy_behavior(self):
         cfg = validate_config({})
-        self.assertEqual(hotkey_sets(cfg), ({"e", "3"}, {"r", "2"}))
+        self.assertEqual(hotkey_sets(cfg), ({"e", "3", "r", "2"}, set()))
         self.assertEqual(action_for(cfg, "e"), ((("f10", 0), ("f11", 0.04)), True, 1.2))
         self.assertEqual(action_for(cfg, "3"), ((("f9", 0), ("f11", 0.04)), True, 1.2))
         self.assertIsNone(action_for(cfg, ""))
@@ -207,14 +214,14 @@ class AppConfigTests(unittest.TestCase):
         self.configured(sy_low="", xl_low="", target_mode="ally", ally_hx_low="0", target_low_key="")
 
     def test_dedicated_low_only_does_not_require_unused_ally_selector(self):
-        cfg = self.configured(sy1="", xl1="", target_mode="ally", target_ally_key="", ally_hx_low="1")
+        cfg = self.configured(sy1="", xl1="", wm1="", fx1="", bl1="", target_mode="ally", target_ally_key="", ally_hx_low="1")
         self.assertEqual(
             action_for(cfg, "t"),
             ((("f5", 0), ("f10", 0.07), ("f11", 0.04)), True, 1.2),
         )
 
-    def test_no_hot_triggers_do_not_require_selectors(self):
-        self.configured(sy1="", xl1="", sy_low="", xl_low="", target_mode="ally",
+    def test_no_triggers_do_not_require_selectors(self):
+        self.configured(sy1="", xl1="", wm1="", fx1="", bl1="", sy_low="", xl_low="", target_mode="ally",
                         target_low_key="", target_ally_key="", ally_hx_low="1")
 
     def test_trigger_duplicates_and_output_collisions_are_rejected(self):
@@ -248,7 +255,7 @@ class AppConfigTests(unittest.TestCase):
             {"xl2": ""},
             {"hx2": ""},
             {"target_mode": "invalid"},
-            {"low_timing": "invalid"},
+            {"advanced_open": "invalid"},
             {"ally_hx_low": "yes"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

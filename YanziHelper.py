@@ -10,12 +10,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from app_config import (DEFAULTS, FEITIAN_GROUPS, LOW_TIMINGS, TARGET_MODES, action_for, cw_finisher, feitian_steps,
+from app_config import (DEFAULTS, FEITIAN_GROUPS, TARGET_MODES, action_for, cw_finisher, feitian_steps,
                         hotkey_sets, normalize_key, read_config_file,
-                        validate_config, write_config_file)
+                        target_slots, validate_config, write_config_file)
 from keyboard_hook import KeyboardHook
-from key_capture import KeyCapture
-from desktop_ui import DesktopUI, configure_display
+from desktop_ui import DesktopUI, StatusOverlay, configure_display
 from macro_engine import MacroEngine, PeriodicKey
 from pydd import DDError, PyDD
 from foreground_guard import ForegroundGuard
@@ -27,31 +26,29 @@ BASE_DIR = Path(__file__).resolve().parent
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BASE_DIR
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
 CONFIG_FILE = APP_DIR / "config.ini"
-BUNDLED_CONFIG_FILE = RESOURCE_DIR / "config.ini"
+BUNDLED_CONFIG_FILE = RESOURCE_DIR / "config.example.ini"
 DD_DLL = RESOURCE_DIR / "ddhid.63340.dll"
 COLOR_TITLE, COLOR_STOP, COLOR_RUN = "#654470", "#8b424d", "#246452"
 
 
 def load_config():
-    # A valid user profile must remain usable even if an older executable
-    # contains a malformed bundled default. Never hide errors in that profile.
-    external = read_config_file(CONFIG_FILE)
-    if external:
-        # Older profiles always selected lowest health before the HoT.
-        external.setdefault("low_timing", DEFAULTS["low_timing"])
-    if BUNDLED_CONFIG_FILE == CONFIG_FILE:
-        return {**DEFAULTS, **external}
-    try:
-        bundled = read_config_file(BUNDLED_CONFIG_FILE)
-    except (OSError, configparser.Error, UnicodeError):
-        if not external:
-            raise
-        return validate_config(external)
-    return {**DEFAULTS, **bundled, **external}
+    if CONFIG_FILE.exists():
+        external = read_config_file(CONFIG_FILE)
+        cfg = {**DEFAULTS, **external}
+        if DEFAULTS.keys() - external.keys():
+            write_config_file(CONFIG_FILE, cfg, preserve=True)
+        return cfg
+    cfg = validate_config(read_config_file(BUNDLED_CONFIG_FILE))
+    write_config_file(CONFIG_FILE, cfg)
+    return cfg
 
 
 def save_config(data):
-    write_config_file(CONFIG_FILE, data)
+    try:
+        write_config_file(CONFIG_FILE, data, preserve=True)
+    except (configparser.Error, UnicodeError):
+        # A failed load disables autosave; an explicit save/import can repair it.
+        write_config_file(CONFIG_FILE, data)
 
 
 def play_sound(filename):
@@ -69,6 +66,14 @@ class YanziHelper:
         self.root, self.dd = root, dd
         self.device_session = device_session
         self.engine = None
+        self.manual_target = False
+        self.selection_keys = ()
+        self.flow_steps = ()
+        self.overlay_step = None
+        self.waiting_hx = False
+        self.overlay_snapshot = None
+        self.yun_trigger = None
+        self.queued_trigger = None
         self.events = queue.Queue()
         self.hook = KeyboardHook(self.events)
         self.foreground_guard = ForegroundGuard()
@@ -90,6 +95,8 @@ class YanziHelper:
         except (OSError, configparser.Error, UnicodeError, ValueError) as exc:
             self.config_load_failed = True
             config_error = f"读取配置失败：{exc}"
+        self.overlay = StatusOverlay(root)
+        self.overlay.apply_settings(self.cfg)
         root.title("妍姿助手")
         icon = RESOURCE_DIR / "24983.png"
         if icon.exists():
@@ -97,10 +104,12 @@ class YanziHelper:
                 root.iconphoto(False, tk.PhotoImage(file=str(icon)))
             except tk.TclError:
                 pass
-        self.key_capture = KeyCapture(self)
         self.view = DesktopUI(self, RESOURCE_DIR)
-        for box in self.key_combos.values():
-            self.key_capture.bind(box)
+        self.saved_settings = self.collect_config()
+        for var in (*self.view.entry_values.values(), self.use_game_macro, self.wanqing, self.foreground_guard_enabled,
+                    self.overlay.opacity):
+            var.trace_add("write", lambda *_: self.refresh_save_reminder())
+        self.overlay.heading.bind("<ButtonRelease-1>", lambda event: self.refresh_save_reminder(), add="+")
         self.refresh_hotkey_cache()
         if start_listener:
             try:
@@ -113,10 +122,9 @@ class YanziHelper:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def select_school(self, school):
-        if (school == self.view.school or self.macro_enabled or self.stopping or self.closing
+        if (school == self.view.page or self.macro_enabled or self.stopping or self.closing
                 or self.profile_dialog_active or self.pending_enable_config is not None):
             return
-        self.key_capture.cancel()
         self.view.select(school)
         self.refresh_hotkey_cache()
 
@@ -128,13 +136,6 @@ class YanziHelper:
                 if field != "ft_self":
                     self.key_combos[field].config(state="disabled" if macro else "readonly")
 
-    def update_target_state(self):
-        editable = not (self.macro_enabled or self.stopping or self.pending_enable_config is not None or self.closing)
-        mode = self.cb_target_mode.get()
-        self.ally_check.config(state="normal" if editable and mode == TARGET_MODES["ally"] else "disabled")
-        uses_low = mode == TARGET_MODES["lowest"] or self.cb_sy_low.get() or self.cb_xl_low.get()
-        self.cb_low_timing.config(state="readonly" if editable and uses_low else "disabled")
-
     def set_all_state(self, enable):
         self.view.lock_navigation(not enable)
         for combo in self.all_combos:
@@ -143,37 +144,44 @@ class YanziHelper:
             widget.config(state="normal" if enable else "disabled")
         if enable:
             self.update_macro_fields()
-        self.update_target_state()
 
     def collect_config(self):
         data = {key: normalize_key(cb.get()) for key, cb in self.key_combos.items()}
-        data.update({key: entry.get().strip() for key, entry in self.entries.items()})
-        mode = self.cb_target_mode.get()
-        data["target_mode"] = next((key for key, label in TARGET_MODES.items() if label == mode), mode)
-        timing = self.cb_low_timing.get()
-        data["low_timing"] = next((key for key, label in LOW_TIMINGS.items() if label == timing), timing)
-        data["ally_hx_low"] = "1" if self.ally_hx_low.get() else "0"
+        data.update({key: value.get().strip() for key, value in self.view.entry_values.items()})
+        data.update(self.overlay.settings())
+        labels = {label: key for key, label in TARGET_MODES.items()}
+        slots = tuple(labels.get(value, value) for value in
+                      (self.view.widgets[field].get() for field in ("target_before", "target_after")))
+        for field in ("target_mode", "ally_hx_low", "target_before", "target_after"):
+            data[field] = self.cfg[field]
+        if slots != target_slots(data):
+            data["target_before"], data["target_after"] = slots
         data["foreground_guard"] = "1" if self.foreground_guard_enabled.get() else "0"
         data["school"] = self.view.school
+        data["wanqing"] = "1" if self.wanqing.get() else "0"
+        data["advanced_open"] = "1" if self.view.page == "advanced" else "0"
         data["ft_use_macro"] = "1" if self.use_game_macro.get() else "0"
         return data
 
     def apply_config(self, data):
-        self.key_capture.cancel()
         merged = {**DEFAULTS, **data}
+        self.cfg = merged
+        self.overlay.apply_settings(merged)
         self.view.select(merged["school"])
+        if merged["advanced_open"] == "1":
+            self.view.select("advanced")
         self.use_game_macro.set(merged["ft_use_macro"] == "1")
+        self.wanqing.set(merged["wanqing"] == "1")
         self.update_macro_fields()
         for key, cb in self.key_combos.items():
             cb.set(merged[key].upper())
         for key, entry in self.entries.items():
             entry.delete(0, tk.END)
             entry.insert(0, merged[key])
-        self.cb_target_mode.set(TARGET_MODES.get(merged["target_mode"], merged["target_mode"]))
-        self.cb_low_timing.set(LOW_TIMINGS.get(merged["low_timing"], merged["low_timing"]))
-        self.ally_hx_low.set(merged["ally_hx_low"] == "1")
+        for field, slot in zip(("target_before", "target_after"), target_slots(merged)):
+            self.view.widgets[field].set(TARGET_MODES.get(slot, slot))
         self.foreground_guard_enabled.set(merged["foreground_guard"] == "1")
-        self.update_target_state()
+        self.saved_settings = self.collect_config()
         self.refresh_hotkey_cache()
 
     def save_current_config(self):
@@ -181,7 +189,10 @@ class YanziHelper:
             return
         with self.profile_dialog():
             try:
-                save_config(validate_config(self.collect_config()))
+                data = validate_config(self.collect_config())
+                save_config(data)
+                self.cfg = data
+                self.saved_settings = self.collect_config()
                 self.config_load_failed = False
             except (ValueError, OSError) as exc:
                 messagebox.showerror("保存配置", str(exc), parent=self.root)
@@ -242,7 +253,6 @@ class YanziHelper:
         # Native file dialogs run a nested event loop. Suspend the global toggle
         # too, so typing a filename cannot enable output or queue a later enable.
         self.profile_dialog_active = True
-        self.key_capture.cancel()
         self.refresh_hotkey_cache()
         self.discard_pending_presses()
         try:
@@ -252,8 +262,14 @@ class YanziHelper:
             self.profile_dialog_active = False
             self.refresh_hotkey_cache()
 
+    def refresh_save_reminder(self):
+        current = self.collect_config()
+        self.view.mark_settings_changed(not self.closing and current != self.saved_settings)
+        return current
+
     def refresh_hotkey_cache(self):
-        cfg = self.active_config if self.macro_enabled else self.collect_config()
+        current = self.refresh_save_reminder()
+        cfg = self.active_config if self.macro_enabled else current
         if cfg["school"] == "feitian":
             toggle = cfg["ft_toggle"]
             suppressed, watched = {cfg["ft_begin"], cfg["ft_confirm"]}, set()
@@ -262,13 +278,18 @@ class YanziHelper:
         else:
             toggle = cfg["toggle"]
             suppressed, watched = hotkey_sets(cfg)
-        suspended = self.profile_dialog_active or self.key_capture.active or self.closing
+        if cfg["overlay_toggle"]:
+            suppressed.add(cfg["overlay_toggle"])
+        suspended = self.profile_dialog_active or self.closing
         self.hook.configure("" if suspended else toggle, suppressed, watched,
                             self.macro_enabled and not suspended)
 
     def stop_macro(self, error=""):
-        self.key_capture.cancel()
         self.macro_enabled = False
+        if self.closing:
+            self.overlay.hide()
+        else:
+            self.overlay.show_stopped()
         self.pending_enable_config = None
         self.stop_error = error
         self.refresh_hotkey_cache()
@@ -290,7 +311,7 @@ class YanziHelper:
         self.status_label.config(text=f"● 错误：{self.stop_error}" if self.stop_error else "● 已停止", fg=COLOR_STOP)
 
     def toggle_macro(self):
-        if self.closing or self.stopping or self.profile_dialog_active or self.key_capture.active:
+        if self.closing or self.stopping or self.profile_dialog_active:
             return
         if self.macro_enabled or self.pending_enable_config is not None:
             self.stop_macro()
@@ -307,7 +328,8 @@ class YanziHelper:
             if self.dd is None:
                 self.dd = PyDD(DD_DLL)
             if self.engine is None:
-                self.engine = MacroEngine(self.dd, self.events, output_allowed=self.foreground_guard.allows_output)
+                self.engine = MacroEngine(self.dd, self.events, output_allowed=self.foreground_guard.allows_output,
+                                          skip_key=self.skip_target_key)
             if not self.engine.ready:
                 self.pending_enable_config = cfg
                 self.set_all_state(False)
@@ -320,12 +342,53 @@ class YanziHelper:
             with self.profile_dialog():
                 messagebox.showerror("无法启动", str(exc), parent=self.root)
 
+    def skip_target_key(self, key):
+        return self.manual_target and key in self.selection_keys
+
+    def switch_target_mode(self):
+        if self.macro_enabled:
+            self.manual_target = not self.manual_target
+            self.update_overlay()
+
+    def update_overlay(self):
+        if self.active_config["school"] == "yunchang":
+            slots = [("手动选人" if self.manual_target and i in (0, 2) else label)
+                     for i, (_, label) in enumerate(self.flow_steps)]
+            status = "运行中" if self.yun_trigger else "等待触发"
+            if self.queued_trigger:
+                status += " · 二段后接" + self.yun_flow(self.queued_trigger)[1][1]
+            if self.waiting_hx:
+                status = "回雪二段保护" + ((" · 接" + self.yun_flow(self.queued_trigger)[1][1])
+                                          if self.queued_trigger else "")
+            self.overlay.show(slots, self.manual_target, status, self.overlay_step,
+                              hotkey=self.active_config["overlay_toggle"], protecting=self.waiting_hx)
+        else:
+            shown = [(i, label) for i, (key, label) in enumerate(self.flow_steps)
+                     if not self.skip_target_key(key)]
+            active = next((j for j, (i, _) in enumerate(shown) if i == self.overlay_step), None)
+            self.overlay.show([label for _, label in shown], self.manual_target, "运行中", active,
+                              hotkey=self.active_config["overlay_toggle"])
+
+    def yun_flow(self, trigger=None):
+        cfg = self.active_config
+        before, after = target_slots(cfg, bool(trigger and trigger in (cfg["sy_low"], cfg["xl_low"])))
+        skill = "GCD 技能"
+        for prefix, label in (("sy", "上元"), ("xl", "翔舞"), ("fx", "风袖"), ("wm", "王母"), ("bl", "婆罗门")):
+            if trigger and trigger in (cfg[prefix + "1"], cfg.get(prefix + "_low")):
+                skill = label
+                break
+        return (("", TARGET_MODES[before]), ("", skill), ("", TARGET_MODES[after]), ("", "回雪"))
+
     def enable_config(self, cfg):
         if not self.foreground_guard.allows_output():
             self.stop_macro("目标窗口已离开前台，请回到目标窗口重新启用。")
             return
         self.pending_enable_config = None
         self.active_config = cfg
+        self.overlay_step = self.overlay_snapshot = None
+        self.waiting_hx = False
+        fields = ("ft_target_key", "ft_self") if cfg["school"] == "feitian" else ("target_low_key", "target_ally_key")
+        self.selection_keys = tuple(cfg[field] for field in fields if cfg[field])
         self.macro_enabled = True
         self.refresh_hotkey_cache()
         self.set_all_state(False)
@@ -333,10 +396,15 @@ class YanziHelper:
         if cfg["school"] == "feitian":
             self.ft_plant_timer = PeriodicKey(cfg["ft_plant"], 20, time.monotonic()) if cfg["ft_plant"] else None
             self.start_feitian_phase(1)
+        else:
+            self.yun_trigger = self.queued_trigger = None
+            self.flow_steps = self.yun_flow()
+            self.update_overlay()
         play_sound("start.wav")
 
     def start_feitian_phase(self, phase):
         cfg = self.active_config
+        self.overlay_step = self.overlay_snapshot = None
         self.ft_phase = phase
         trigger = f"feitian-{phase}"
         steps = cw_finisher(cfg) if phase == 4 else feitian_steps(cfg, phase)
@@ -346,6 +414,17 @@ class YanziHelper:
             self.engine.release(trigger)
         status = {1: "常态刷血", 2: "召宠中 · 看到圣蝎后再按当前爆发键",
                   3: "献祭并召蝶 · 看到碧蝶后再按当前爆发键", 4: "橙武特效 · 圣手爆菜"}
+        field_labels = {cfg[field]: label for group in FEITIAN_GROUPS for field, label, _ in group}
+        field_labels.update({cfg["ft_weapon"]: "橙武特效", cfg["ft_shengshou"]: "圣手织天"})
+        if phase == 4:
+            self.flow_steps = [(cfg["ft_weapon"], "橙武特效"), (cfg["ft_target_key"], "血低"),
+                               (cfg["ft_shengshou"], "圣手织天"), (cfg["ft_pet"], "蝶鸾"),
+                               (cfg["ft_heal"], "醉舞九天"), (cfg["ft_target_key"], "血低")]
+        else:
+            self.flow_steps = [(key, field_labels[key]) for key, _ in steps]
+            if phase == 1 and cfg["ft_plant"]:
+                self.flow_steps.append((cfg["ft_plant"], "迷仙引梦"))
+        self.update_overlay()
         self.status_label.config(text="● " + status[phase], fg=COLOR_RUN)
 
     def feitian_press(self, key):
@@ -370,12 +449,51 @@ class YanziHelper:
 
     def send_game_macro(self):
         cfg = self.active_config
+        self.overlay_step = self.overlay_snapshot = None
         self.ft_phase = "game_macro"
+        self.flow_steps = [(cfg["ft_self"], "选择自己"), ("", "游戏内爆发宏")]
+        self.update_overlay()
         # Key presses last 40 ms. Eleven taps spaced by 100 ms run for about 1.5 s.
         steps = ((cfg["ft_self"], 0),) + ((cfg["ft_macro_key"], 0.1),) * 11
         self.engine.submit("game_macro", steps)
         self.engine.release("game_macro")
         self.status_label.config(text="● 游戏宏爆发 · 看到碧蝶按通用确认键，未出蝶可重按爆发键", fg=COLOR_RUN)
+
+    def refresh_overlay_progress(self):
+        snapshot = self.engine.overlay_state()
+        if not isinstance(snapshot, tuple) or snapshot == self.overlay_snapshot:
+            return
+        self.overlay_snapshot = snapshot
+        current, queued, progress, self.waiting_hx = snapshot
+        self.overlay_step = None
+        if self.active_config["school"] == "yunchang":
+            self.yun_trigger = progress[0] if progress else current
+            self.queued_trigger = queued or (current if current != self.yun_trigger else None)
+            self.flow_steps = self.yun_flow(self.yun_trigger)
+            if progress:
+                if len(progress) == 3 and progress[2]:
+                    self.flow_steps = (("", "保留目标"), self.flow_steps[1], ("", "保留目标"), self.flow_steps[3])
+                    self.overlay_step = (1, 3)[progress[1]]
+                    self.update_overlay()
+                    return
+                # The executable sequence omits empty target slots. Two slots may
+                # use the same key, so map by sequence position, not by key name.
+                positions = [i for i, (_, label) in enumerate(self.flow_steps)
+                             if i in (1, 3) or label != TARGET_MODES["none"]]
+                self.overlay_step = positions[progress[1]]
+        elif progress:
+            trigger, index = progress
+            phase = self.ft_phase
+            if trigger == "game_macro" and phase == "game_macro":
+                self.overlay_step = min(index, 1)
+            elif trigger == f"feitian-{phase}":
+                if index == -1:
+                    self.overlay_step = len(self.flow_steps) - 1
+                elif phase == 4 and index >= 2:
+                    self.overlay_step = 2 + (index - 2) % 4
+                else:
+                    self.overlay_step = index
+        self.update_overlay()
 
     def poll_events(self):
         if self.closing:
@@ -405,23 +523,33 @@ class YanziHelper:
             elif event == "recovered" and self.pending_enable_config is not None and self.engine.ready:
                 self.enable_config(self.pending_enable_config)
             elif event == "press":
-                if self.profile_dialog_active or self.key_capture.active:
+                if self.profile_dialog_active:
                     continue
                 cfg = self.active_config if self.macro_enabled else self.collect_config()
                 if value == cfg["ft_toggle" if cfg["school"] == "feitian" else "toggle"]:
                     self.toggle_macro()
+                elif self.macro_enabled and value == cfg["overlay_toggle"]:
+                    self.switch_target_mode()
                 elif self.macro_enabled and cfg["school"] == "feitian":
                     self.feitian_press(value)
                 elif self.macro_enabled:
                     action = action_for(self.active_config, value)
                     if action:
                         steps, repeat, interval = action
-                        if self.engine.submit(value, steps, repeat, interval):
-                            sequence = " → ".join(key.upper() for key, _ in steps)
+                        options = {}
+                        if cfg["wanqing"] == "1":
+                            options["skill_key"] = next(key for key, _ in steps if key not in self.selection_keys)
+                            if value == cfg["fx1"]:
+                                options["keep_after"] = cfg["xl2"]
+                                options["kept_steps"] = ((cfg["fx2"], 0), (cfg["hx2"], float(cfg["delay_ms"]) / 1000))
+                        if self.engine.submit(value, steps, repeat, interval, wait_for_hx=True, **options):
+                            sequence = " → ".join(key.upper() for key, _ in steps if not self.skip_target_key(key))
                             self.status_label.config(
                                 text=f"● 运行中 · 已收到 {value.upper()}，已提交 {sequence}", fg=COLOR_RUN)
             elif event == "release" and self.engine:
                 self.engine.release(value)
+        if self.macro_enabled:
+            self.refresh_overlay_progress()
         if (self.macro_enabled and self.active_config["school"] == "feitian"
                 and self.ft_phase == 4 and self.engine.idle and self.engine.ready):
             self.start_feitian_phase(1)
