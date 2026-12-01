@@ -35,8 +35,10 @@ class AppConfigTests(unittest.TestCase):
             for after, post in keys.items():
                 with self.subTest(before=before, after=after):
                     cfg = self.configured(target_before=before, target_after=after)
-                    for trigger, skill in ((cfg["sy1"], "f10"), (cfg["xl1"], "f9")):
-                        steps, _, _ = action_for(cfg, trigger)
+                    for prefix in ("sy", "xl", "wm", "fx", "bl"):
+                        skill = cfg[f"{prefix}2"]
+                        steps, repeat, _ = action_for(cfg, cfg[f"{prefix}1"])
+                        self.assertEqual(repeat, prefix in ("sy", "xl"))
                         self.assertEqual([key for key, _ in steps], pre + [skill] + post + ["f11"])
 
     def test_legacy_file_gains_optional_defaults_without_changing_keys(self):
@@ -138,7 +140,12 @@ class AppConfigTests(unittest.TestCase):
                 with self.subTest(mode=mode, trigger=trigger):
                     self.assertIn(trigger, suppressed)
                     self.assertNotIn(trigger, watched)
-                    self.assertEqual(action_for(cfg, trigger), (((output, 0), ("f11", 0.04)), False, 1.2))
+                    expected = {
+                        "none": ((output, 0), ("f11", 0.04)),
+                        "lowest": (("f5", 0), (output, 0.07), ("f11", 0.04)),
+                        "ally": (("f6", 0), (output, 0.07), ("f5", 0.04), ("f11", 0.07)),
+                    }
+                    self.assertEqual(action_for(cfg, trigger), (expected[mode], False, 1.2))
             # Direct 回雪 remains entirely under the game's own bindings.
             for trigger in ("q", "f11"):
                 self.assertNotIn(trigger, suppressed | watched)
@@ -207,14 +214,14 @@ class AppConfigTests(unittest.TestCase):
         self.configured(sy_low="", xl_low="", target_mode="ally", ally_hx_low="0", target_low_key="")
 
     def test_dedicated_low_only_does_not_require_unused_ally_selector(self):
-        cfg = self.configured(sy1="", xl1="", target_mode="ally", target_ally_key="", ally_hx_low="1")
+        cfg = self.configured(sy1="", xl1="", wm1="", fx1="", bl1="", target_mode="ally", target_ally_key="", ally_hx_low="1")
         self.assertEqual(
             action_for(cfg, "t"),
             ((("f5", 0), ("f10", 0.07), ("f11", 0.04)), True, 1.2),
         )
 
-    def test_no_hot_triggers_do_not_require_selectors(self):
-        self.configured(sy1="", xl1="", sy_low="", xl_low="", target_mode="ally",
+    def test_no_triggers_do_not_require_selectors(self):
+        self.configured(sy1="", xl1="", wm1="", fx1="", bl1="", sy_low="", xl_low="", target_mode="ally",
                         target_low_key="", target_ally_key="", ally_hx_low="1")
 
     def test_trigger_duplicates_and_output_collisions_are_rejected(self):

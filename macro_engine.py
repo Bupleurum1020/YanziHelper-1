@@ -26,6 +26,10 @@ class _Sequence:
     periodic: PeriodicKey | None = None
     released: bool = False
     wait_for_hx: bool = False
+    skill_key: str = ""
+    keep_after: str = ""
+    kept_steps: tuple[tuple[str, float], ...] = ()
+    keeping_target: bool = False
 
 
 class _OutputBlocked(Exception):
@@ -67,6 +71,7 @@ class MacroEngine:
         self._token = 0
         self._stop_generation = 0
         self._hx_until = 0.0
+        self._last_skill = ""
         self._progress = None
         self._held: set[str] = set()
         self._pending: _Sequence | None = None
@@ -114,9 +119,15 @@ class MacroEngine:
             next_round = self._deferred
             if next_round is None and current and current.wait_for_hx and current.repeat and not current.released:
                 next_round = current
+            dispatched = None
+            if progress:
+                sequence, index = progress
+                dispatched = (sequence.trigger, index)
+                if sequence.keeping_target:
+                    dispatched += (True,)
             return (current.trigger if current else None,
                     next_round.trigger if next_round else None,
-                    (progress[0].trigger, progress[1]) if progress else None, waiting)
+                    dispatched, waiting)
 
     def submit(
         self,
@@ -125,6 +136,7 @@ class MacroEngine:
         repeat: bool = False,
         interval: float = 1.2,
         *, periodic: PeriodicKey | None = None, wait_for_hx: bool = False,
+        skill_key: str = "", keep_after: str = "", kept_steps: tuple[tuple[str, float], ...] = (),
     ) -> bool:
         """Queue the new sequence and return whether it was accepted."""
         trigger = trigger.strip().lower()
@@ -151,7 +163,8 @@ class MacroEngine:
             if not defer:
                 self._token += 1
             request = _Sequence(self._token, trigger, normalized, bool(repeat), interval,
-                                periodic, wait_for_hx=wait_for_hx)
+                                periodic, wait_for_hx=wait_for_hx, skill_key=skill_key,
+                                keep_after=keep_after, kept_steps=kept_steps)
             if defer:
                 self._deferred = request
             else:
@@ -171,6 +184,7 @@ class MacroEngine:
             self._condition.notify_all()
 
     def _cancel_locked(self) -> None:
+        self._last_skill = ""
         self._stop_generation += 1
         self._token += 1
         self._pending = None
@@ -294,7 +308,12 @@ class MacroEngine:
                         if self._cancelled_locked(sequence, first):
                             return False
                         self._progress = (sequence, index)
+                        generation = self._stop_generation
                     self._dd.key_press(key)
+                    if key == sequence.skill_key:
+                        with self._condition:
+                            if generation == self._stop_generation:
+                                self._last_skill = key
                 return True
             except _OutputBlocked:
                 raise
@@ -310,6 +329,10 @@ class MacroEngine:
 
     def _execute(self, sequence: _Sequence) -> None:
         first = True
+        with self._condition:
+            sequence.keeping_target = bool(sequence.kept_steps and sequence.keep_after
+                                           and sequence.keep_after == self._last_skill)
+        steps = sequence.kept_steps if sequence.keeping_target else sequence.steps
         if sequence.wait_for_hx:
             with self._condition:
                 generation = self._stop_generation
@@ -324,7 +347,7 @@ class MacroEngine:
                 periodic.due_at = time.monotonic() + periodic.interval
                 if not self._wait(sequence, sequence.interval, first):
                     return
-            for index, (key, delay) in enumerate(sequence.steps):
+            for index, (key, delay) in enumerate(steps):
                 if not self._wait(sequence, delay, first):
                     return
                 if not self._send_step(sequence, key, first, index):

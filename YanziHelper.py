@@ -106,7 +106,7 @@ class YanziHelper:
                 pass
         self.view = DesktopUI(self, RESOURCE_DIR)
         self.saved_settings = self.collect_config()
-        for var in (*self.view.entry_values.values(), self.use_game_macro, self.foreground_guard_enabled,
+        for var in (*self.view.entry_values.values(), self.use_game_macro, self.wanqing, self.foreground_guard_enabled,
                     self.overlay.opacity):
             var.trace_add("write", lambda *_: self.refresh_save_reminder())
         self.overlay.heading.bind("<ButtonRelease-1>", lambda event: self.refresh_save_reminder(), add="+")
@@ -158,6 +158,7 @@ class YanziHelper:
             data["target_before"], data["target_after"] = slots
         data["foreground_guard"] = "1" if self.foreground_guard_enabled.get() else "0"
         data["school"] = self.view.school
+        data["wanqing"] = "1" if self.wanqing.get() else "0"
         data["advanced_open"] = "1" if self.view.page == "advanced" else "0"
         data["ft_use_macro"] = "1" if self.use_game_macro.get() else "0"
         return data
@@ -170,6 +171,7 @@ class YanziHelper:
         if merged["advanced_open"] == "1":
             self.view.select("advanced")
         self.use_game_macro.set(merged["ft_use_macro"] == "1")
+        self.wanqing.set(merged["wanqing"] == "1")
         self.update_macro_fields()
         for key, cb in self.key_combos.items():
             cb.set(merged[key].upper())
@@ -374,8 +376,6 @@ class YanziHelper:
         for prefix, label in (("sy", "上元"), ("xl", "翔舞"), ("fx", "风袖"), ("wm", "王母"), ("bl", "婆罗门")):
             if trigger and trigger in (cfg[prefix + "1"], cfg.get(prefix + "_low")):
                 skill = label
-                if prefix not in ("sy", "xl"):
-                    before = after = "none"
                 break
         return (("", TARGET_MODES[before]), ("", skill), ("", TARGET_MODES[after]), ("", "回雪"))
 
@@ -471,6 +471,11 @@ class YanziHelper:
             self.queued_trigger = queued or (current if current != self.yun_trigger else None)
             self.flow_steps = self.yun_flow(self.yun_trigger)
             if progress:
+                if len(progress) == 3 and progress[2]:
+                    self.flow_steps = (("", "保留目标"), self.flow_steps[1], ("", "保留目标"), self.flow_steps[3])
+                    self.overlay_step = (1, 3)[progress[1]]
+                    self.update_overlay()
+                    return
                 # The executable sequence omits empty target slots. Two slots may
                 # use the same key, so map by sequence position, not by key name.
                 positions = [i for i, (_, label) in enumerate(self.flow_steps)
@@ -531,7 +536,13 @@ class YanziHelper:
                     action = action_for(self.active_config, value)
                     if action:
                         steps, repeat, interval = action
-                        if self.engine.submit(value, steps, repeat, interval, wait_for_hx=True):
+                        options = {}
+                        if cfg["wanqing"] == "1":
+                            options["skill_key"] = next(key for key, _ in steps if key not in self.selection_keys)
+                            if value == cfg["fx1"]:
+                                options["keep_after"] = cfg["xl2"]
+                                options["kept_steps"] = ((cfg["fx2"], 0), (cfg["hx2"], float(cfg["delay_ms"]) / 1000))
+                        if self.engine.submit(value, steps, repeat, interval, wait_for_hx=True, **options):
                             sequence = " → ".join(key.upper() for key, _ in steps if not self.skip_target_key(key))
                             self.status_label.config(
                                 text=f"● 运行中 · 已收到 {value.upper()}，已提交 {sequence}", fg=COLOR_RUN)

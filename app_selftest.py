@@ -238,6 +238,7 @@ def run(report_path: Path) -> int:
             "target_low_key": "f5",
             "target_ally_key": "tab",
             "ally_hx_low": "1",
+            "wanqing": "1",
             "delay_ms": "5",
             "target_delay_ms": "5",
         }
@@ -251,14 +252,17 @@ def run(report_path: Path) -> int:
         trace("x", ["f5", "f9", "f11"], "lowest_dance_hot_overrides_ally_mode")
         trace("e", ["tab", "f10", "f5", "f11"], "ally_upper_hot_then_lowest_hx")
         trace("3", ["tab", "f9", "f5", "f11"], "ally_dance_hot_then_lowest_hx")
+        trace("2", ["f7", "f11"], "wanqing_keeps_current_target")
+        trace("2", ["tab", "f7", "f5", "f11"], "next_fengxiu_resumes_selection")
         require(ui.overlay.window.state() != "withdrawn", "running overlay hidden")
         ui.events.put(("press", "v"))
         ui.events.put(("release", "v"))
         trace("e", ["f10", "f11"], "manual_target_skips_both_slots")
+        trace("r", ["f8", "f11"], "manual_wangmu_then_hx")
         ui.events.put(("press", "v"))
         ui.events.put(("release", "v"))
         trace("e", ["tab", "f10", "f5", "f11"], "automatic_target_restored")
-        trace("r", ["f8", "f11"], "wangmu_then_hx")
+        trace("r", ["tab", "f8", "f5", "f11"], "wangmu_then_hx")
         suppressed, watched = module.hotkey_sets(ui.active_config)
         require("q" not in suppressed | watched, "direct HX was intercepted")
         require("r" in suppressed and "r" not in watched, "ordinary skill was not intercepted")

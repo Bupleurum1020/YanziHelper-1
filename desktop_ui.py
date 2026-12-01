@@ -170,6 +170,7 @@ class DesktopUI:
             canvas, text="● 已停止", fg=MUTED, font=self.font(COLUMN_LABEL), anchor="w", justify="left",
             bd=0, highlightthickness=0, padx=self.px(7))
         hints = {
+            "wanqing_help": "上一招是翔舞时，下次风袖和随后接的回雪都会保留当前目标。\n要让风袖落在翔舞的目标上，请将回雪前的选人设为「助手不选人」。",
             "timing_help": "如果2段回雪卡不准，请调节这里的各项时间延迟",
             "keybinding_help": "快捷键设置方式",
             "target_low_key_help": "快捷键设置-剑心插件集-选择最低血量队友",
@@ -211,8 +212,10 @@ class DesktopUI:
             app.all_entries.append(entry)
         # Keep the BooleanVars on the controller so imported profiles use the same controls.
         app.use_game_macro = tk.BooleanVar(canvas, app.cfg["ft_use_macro"] == "1")
+        app.wanqing = tk.BooleanVar(canvas, app.cfg["wanqing"] == "1")
         app.foreground_guard_enabled = tk.BooleanVar(canvas, app.cfg["foreground_guard"] == "1")
         for field, label, var, command in (
+                ("wanqing", "适配晚晴", app.wanqing, None),
                 ("ft_use_macro", "使用游戏内爆发宏", app.use_game_macro, app.update_macro_fields),
                 ("foreground_guard", "前台保护", app.foreground_guard_enabled, None)):
             check = tk.Checkbutton(canvas, text=label, variable=var, command=command,
@@ -273,7 +276,7 @@ class DesktopUI:
                      background=soft, padding=0, anchor="center", borderwidth=1)
         for name in PAGES:
             self.widgets[name].configure(style="Selected.TButton" if name == page else "Nav.TButton")
-        for name in ("ft_use_macro", "foreground_guard"):
+        for name in ("ft_use_macro", "wanqing", "foreground_guard"):
             self.widgets[name].configure(bg=paper, fg=INK, activebackground=soft, activeforeground=INK,
                                          selectcolor=neutral, disabledforeground="#777180",
                                          highlightbackground=paper, highlightcolor=accent)
@@ -562,17 +565,22 @@ class DesktopUI:
             # Read down the timeline. The two editable steps sit beside the
             # skills they target, on the same grid as the timing controls.
             spine = left + CARD_PAD + 6
+            flow_gap = (bottom - 20 - first) / 4
             p = self.px
-            self.canvas.create_line(p(spine), p(first), p(spine), p(first + 3 * gap),
+            self.canvas.create_line(p(spine), p(first), p(spine), p(first + 3 * flow_gap),
                                     fill=self.rule, width=2, tags="ink")
             for i, (label, field) in enumerate((("选人", "target_before"), ("使用 GCD 技能", None),
                                                 ("选人", "target_after"), ("回雪", None))):
-                y = first + i * gap
+                y = first + i * flow_gap
                 self.canvas.create_oval(p(spine - 4), p(y - 4), p(spine + 4), p(y + 4),
                                         fill=self.accent if field else self.paper, outline=self.accent, tags="ink")
                 self.text(spine + 13, y, label, bold=not field)
                 if field:
                     self.control(field, left + value_offset, y, min(186, card - value_offset - CARD_PAD))
+            check_x = left + CARD_PAD - 4
+            check_width = self.widgets["wanqing"].winfo_reqwidth() / self.scale
+            self.control("wanqing", check_x, bottom - 20, check_width, 24)
+            self.control("wanqing_help", check_x + check_width + 5, bottom - 20, 23, 22)
             right_fields = (("接回雪延迟", "delay_ms", "ms"),
                             ("二段回雪时间", "loop_interval_s", "s"),
                             ("选人后等待", "target_delay_ms", "ms"))

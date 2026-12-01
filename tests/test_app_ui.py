@@ -75,7 +75,7 @@ class AppIntegrationTests(unittest.TestCase):
                     self.root.update()
                     dedicated = {"sy_low", "xl_low"}
                     expected = common | {"advanced": dedicated, "feitian": feitian_fields,
-                                         "yunchang": (fields - feitian_fields - dedicated) | {"keybinding_help", "target_low_key_help", "target_ally_key_help", "timing_help"}}[school]
+                                         "yunchang": (fields - feitian_fields - dedicated) | {"keybinding_help", "target_low_key_help", "target_ally_key_help", "timing_help", "wanqing_help"}}[school]
                     canvas = view.canvas
                     shown = {key for key, item in view.windows.items()
                              if canvas.itemcget(item, "state") != "hidden"}

@@ -12,6 +12,7 @@ SKILLS = (("上元点鬟", "sy"), ("翔鸾舞柳", "xl"), ("回雪飘摇", "hx")
           ("风袖低昂", "fx"), ("王母挥袂", "wm"), ("婆罗门", "bl"))
 TARGET_MODES = {"none": "助手不选人", "lowest": "选血低", "ally": "选盟友"}
 DEFAULTS = {
+    "wanqing": "0",
     "overlay_opacity": "100", "overlay_position": "", "overlay_toggle": "",
     "toggle": "f3", "delay_ms": "40", "loop_interval_s": "1.2",
     "hx1": "q", "hx2": "f11", "sy1": "e", "sy2": "f10",
@@ -163,6 +164,8 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
         raise ValueError("高级设置页面配置无效。")
     if cfg["ally_hx_low"] not in {"0", "1"}:
         raise ValueError("回雪前选最低血量的配置无效。")
+    if cfg["wanqing"] not in {"0", "1"}:
+        raise ValueError("适配晚晴的配置无效。")
     if cfg["foreground_guard"] not in {"0", "1"}:
         raise ValueError("前台窗口保护的配置无效。")
 
@@ -205,14 +208,14 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
         if cfg[f"{prefix}1"] or cfg.get(f"{prefix}_low"):
             if not cfg[f"{prefix}2"] or not cfg["hx2"]:
                 raise ValueError(f"设置{label}触发键后，请同时设置该技能和回雪的游戏第二快捷键。")
-    uses_ordinary_hot = bool(cfg["sy1"] or cfg["xl1"])
+    uses_ordinary_trigger = any(cfg[f"{prefix}1"] for _, prefix in SKILLS if prefix != "hx")
     slots = target_slots(cfg)
     if any(slot not in TARGET_MODES for slot in slots):
         raise ValueError("请分别设置 GCD 前和回雪前的选人模式。")
-    low_needed = cfg["sy_low"] or cfg["xl_low"] or (uses_ordinary_hot and "lowest" in slots)
+    low_needed = cfg["sy_low"] or cfg["xl_low"] or (uses_ordinary_trigger and "lowest" in slots)
     if low_needed and not cfg["target_low_key"]:
         raise ValueError("请填写游戏中“选择最低血量”的快捷键。")
-    if uses_ordinary_hot and "ally" in slots and not cfg["target_ally_key"]:
+    if uses_ordinary_trigger and "ally" in slots and not cfg["target_ally_key"]:
         raise ValueError("请填写游戏中“选择盟友”的快捷键。")
     return cfg
 
@@ -227,8 +230,10 @@ def action_for(cfg: dict[str, str], trigger: str):
     """Return immutable key/delay steps, repeat flag and repeat interval."""
     delay = float(cfg["delay_ms"]) / 1000.0
     select_delay = float(cfg["target_delay_ms"]) / 1000.0
-    for prefix in ("sy", "xl"):
-        ordinary, lowest = cfg[f"{prefix}1"], cfg[f"{prefix}_low"]
+    for _, prefix in SKILLS:
+        if prefix == "hx":
+            continue
+        ordinary, lowest = cfg[f"{prefix}1"], cfg.get(f"{prefix}_low")
         if trigger and trigger in {ordinary, lowest}:
             before, after = target_slots(cfg, dedicated=trigger == lowest)
             selectors = {"lowest": cfg["target_low_key"], "ally": cfg["target_ally_key"], "none": ""}
@@ -239,8 +244,5 @@ def action_for(cfg: dict[str, str], trigger: str):
             if selectors[after]:
                 steps.append((selectors[after], delay))
             steps.append((cfg["hx2"], select_delay if selectors[after] else delay))
-            return tuple(steps), True, float(cfg["loop_interval_s"])
-    for prefix in ("wm", "fx", "bl"):
-        if trigger and trigger == cfg[f"{prefix}1"]:
-            return ((cfg[f"{prefix}2"], 0.0), (cfg["hx2"], delay)), False, float(cfg["loop_interval_s"])
+            return tuple(steps), prefix in ("sy", "xl"), float(cfg["loop_interval_s"])
     return None
