@@ -18,9 +18,10 @@ from unittest.mock import MagicMock, patch
 
 import YanziHelper as app
 import dd_lifecycle as lifecycle
-from app_config import DEFAULTS, MOUSE_TRIGGER_FIELDS, TARGET_MODES, key_label
+from app_config import DEFAULTS, MOUSE_TRIGGER_FIELDS, TARGET_MODES, key_label, yun_flow_settings
 from dd_device import DDDeviceController
 from dd_lifecycle import DDDriverSession
+from macro_engine import FlowTargets
 
 
 def tearDownModule():
@@ -34,8 +35,10 @@ class AppIntegrationTests(unittest.TestCase):
         self.root.withdraw()
         self.patches = [patch.object(app, "load_config", return_value=dict(DEFAULTS)),
                         patch.object(app, "save_config"), patch.object(app, "play_sound"),
-                        patch.object(app.messagebox, "showerror")]
-        self.loaded, self.save, self.sound, self.error = [item.start() for item in self.patches]
+                        patch.object(app.messagebox, "showerror"),
+                        patch.object(app, "exit_reminder_disabled", return_value=False),
+                        patch.object(app, "ask_exit_restart_reminder", return_value=False)]
+        self.loaded, self.save, self.sound, self.error, _, self.exit_reminder = [item.start() for item in self.patches]
         self.driver = MagicMock()
         self.ui = app.YanziHelper(self.root, self.driver, start_listener=False)
         self.root.update_idletasks()
@@ -186,10 +189,31 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(errors, [])
 
     def test_old_profile_has_no_added_behavior(self):
-        self.assertEqual(DEFAULTS, self.ui.collect_config())
+        self.assertEqual({**DEFAULTS, **yun_flow_settings(DEFAULTS)}, self.ui.collect_config())
         self.assertEqual({"sy_low", "xl_low"}, {k for k in self.ui.key_combos if k.endswith("_low")})
         self.assertIsNone(self.ui.engine)
         self.driver.assert_not_called()
+
+    def assert_yun_flow_timeline(self, view):
+        body = view.bodies["yunchang"]
+        items = body.find_withtag("yun-flow-path")
+        labels = [item for item in items if body.type(item) == "text"]
+        self.assertEqual([body.itemcget(item, "text") for item in labels],
+                         ["选人", "使用 GCD 技能", "选人", "回雪"])
+        positions = [body.coords(item)[1] for item in labels]
+        self.assertEqual(positions, sorted(set(positions)))
+        track, = [body.coords(item) for item in items if body.type(item) == "line"]
+        self.assertEqual(track[0], track[2])
+        self.assertEqual(track[1::2], [positions[0], positions[-1]])
+        markers = [body.coords(item) for item in items if body.type(item) == "oval"]
+        self.assertEqual([((x1 + x2) / 2, (y1 + y2) / 2) for x1, y1, x2, y2 in markers],
+                         [(track[0], y) for y in positions])
+        for field, row in (("target_before", 0), ("target_after", 2)):
+            self.assertEqual(body.coords(view.windows[field])[1], positions[row])
+            self.assertGreater(body.bbox(view.windows[field])[0], body.bbox(labels[row])[2])
+            widget = view.widgets[field]
+            widget.xview_moveto(0)
+            self.assertEqual(widget.xview(), (0.0, 1.0), field)
 
     def test_layout_on_both_pages_at_default_and_small_window_sizes(self):
         self.assertEqual(self.root.title(), f"妍姿助手 {app.APP_VERSION}")
@@ -197,7 +221,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.root.deiconify()
         self.root.update()
         view = self.ui.view
-        common = {"overlay_settings", "capture_help", "advanced", "status", "yunchang", "feitian", "foreground_guard",
+        common = {"overlay_settings", "advanced", "status", "yunchang", "feitian", "foreground_guard",
                   "import", "export", "save"}
         fields = set(DEFAULTS) - {"overlay_toggle", "advanced_open", "overlay_opacity", "overlay_position", "school", "foreground_guard", "target_mode", "ally_hx_low"}
         feitian_fields = {key for key in fields if key.startswith("ft_")}
@@ -212,17 +236,26 @@ class AppIntegrationTests(unittest.TestCase):
                     view.widgets[school].invoke()
                     self.root.update()
                     dedicated = {"sy_low", "xl_low"}
-                    expected = common | {"advanced": dedicated | {"overlay_opacity", "overlay_opacity_value", "overlay_toggle",
-                                                                   "overlay_opacity_help", "overlay_toggle_help"},
-                                         "feitian": feitian_fields | {"burst_help", "ft_timing_help"},
-                                         "yunchang": (fields - feitian_fields - dedicated) | {"keybinding_help", "target_low_key_help", "target_ally_key_help", "timing_help", "wanqing_help"}}[school]
+                    expected = common | {
+                        "advanced": dedicated | {"advanced_capture_help", "overlay_opacity", "overlay_opacity_value",
+                                                  "overlay_toggle", "overlay_opacity_help", "overlay_toggle_help"},
+                        "feitian": feitian_fields | {"ft_capture_help", "burst_help", "ft_timing_help"},
+                        "yunchang": (fields - feitian_fields - dedicated) | {
+                            "capture_help", "keybinding_help", "target_low_key_help", "target_ally_key_help",
+                            "timing_help", "wanqing_help", "flow_tab_whack", "flow_tab_hot", "flow_tab_manual",
+                            "yun_flow_enabled"},
+                    }[school]
                     canvas = view.canvas
+                    body = view.bodies[school]
+                    if school == "yunchang":
+                        self.assert_yun_flow_timeline(view)
                     shown = {key for key, item in view.windows.items()
-                             if canvas.itemcget(item, "state") != "hidden"}
+                             if view.control_surfaces[key] in (canvas, body)
+                             and view.control_surfaces[key].itemcget(item, "state") != "hidden"}
                     self.assertEqual(shown, expected)
                     self.assertTrue(str(view.widgets[school].cget("style")).endswith(".Selected.TButton"))
                     self.assertTrue(canvas.itemcget(view.background, "image"))
-                    boxes = {key: canvas.bbox(view.windows[key]) for key in shown}
+                    boxes = {key: view.control_bbox(key) for key in shown}
                     x1, y1, x2, y2 = view.art.portrait_box
                     nav_bottom = max(boxes[tab][3] for tab in ("yunchang", "feitian", "advanced"))
                     self.assertGreaterEqual(y1 - nav_bottom, view.px(6))
@@ -230,13 +263,15 @@ class AppIntegrationTests(unittest.TestCase):
                     self.assertTrue(0 < x1 < x2 < boxes["overlay_settings"][2] + view.px(15))
                     for key, box in boxes.items():
                         widget = view.widgets[key]
-                        if widget.winfo_class() in {"TCombobox", "TEntry", "TButton"}:
+                        if widget.winfo_class() in {"TCombobox", "TEntry", "TButton", "TCheckbutton"}:
                             self.assertGreaterEqual(box[3] - box[1], widget.winfo_reqheight(), key)
-                        if widget.winfo_class() == "TButton":
+                        if widget.winfo_class() in {"TButton", "TCheckbutton"}:
                             self.assertGreaterEqual(box[2] - box[0], widget.winfo_reqwidth(), key)
-                    for item in canvas.find_withtag("ink"):
-                        if canvas.type(item) == "text":
-                            boxes[(item, canvas.itemcget(item, "text"))] = canvas.bbox(item)
+                    for surface, (ox, oy) in ((canvas, (0, 0)), (body, view.displayed_layout.body_bounds[:2])):
+                        for item in surface.find_withtag("ink"):
+                            if surface.type(item) == "text":
+                                x1, y1, x2, y2 = surface.bbox(item)
+                                boxes[(surface, item, surface.itemcget(item, "text"))] = x1 + ox, y1 + oy, x2 + ox, y2 + oy
                     _, _, width, height = map(int, canvas.cget("scrollregion").split())
                     for name, (x1, y1, x2, y2) in boxes.items():
                         self.assertTrue(0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height, name)
@@ -252,9 +287,11 @@ class AppIntegrationTests(unittest.TestCase):
                         self.root.update_idletasks()
                         for key in shown:
                             widget = view.widgets[key]
-                            if (widget.winfo_ismapped() and widget.winfo_x() >= 0 and widget.winfo_y() >= 0
-                                    and widget.winfo_x() + widget.winfo_width() <= canvas.winfo_width()
-                                    and widget.winfo_y() + widget.winfo_height() <= canvas.winfo_height()):
+                            x = widget.winfo_rootx() - canvas.winfo_rootx()
+                            y = widget.winfo_rooty() - canvas.winfo_rooty()
+                            if (widget.winfo_ismapped() and x >= 0 and y >= 0
+                                    and x + widget.winfo_width() <= canvas.winfo_width()
+                                    and y + widget.winfo_height() <= canvas.winfo_height()):
                                 if key not in reached and key in self.ui.key_combos:
                                     original = widget.get()
                                     examples = ("SPACE", "NUM0", key_label("x2")) if key in MOUSE_TRIGGER_FIELDS else ("SPACE", "NUM0")
@@ -291,12 +328,17 @@ class AppIntegrationTests(unittest.TestCase):
                     ui.select_school(page)
                     root.update()
                     view = ui.view
+                    if page == "yunchang":
+                        self.assert_yun_flow_timeline(view)
                     self.assertFalse(view.horizontal.winfo_ismapped())
                     self.assertFalse(view.vertical.winfo_ismapped())
-                    for field in ("save", "overlay_settings"):
+                    switches = {"yunchang": ("yun_flow_enabled", "wanqing"), "feitian": ("ft_use_macro",), "advanced": ()}
+                    for field in ("save", "overlay_settings", "foreground_guard", *switches[page]):
                         widget = view.widgets[field]
                         self.assertTrue(widget.winfo_ismapped(), (page, field))
                         self.assertLessEqual(widget.winfo_y() + widget.winfo_height(), 880)
+                        self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth(), (page, field))
+                        self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight(), (page, field))
             finally:
                 root.after_cancel(ui.poll_id)
                 ui.hook.close()
@@ -387,7 +429,8 @@ class AppIntegrationTests(unittest.TestCase):
 
         overlay = self.ui.overlay
         overlay.window.attributes("-alpha", 0)
-        overlay.show(("选盟友", "上元", "回雪"), False, "运行中", 1, hotkey="x1")
+        overlay.show(("选盟友", "上元", "回雪"), False, "运行中", 1, hotkey="x1",
+                     flow_label="铺 HoT", flow_labels=("铺 HoT", "手动目标"))
         self.root.update()
         self.assertEqual(overlay.surface.itemcget(overlay.keycap_text, "text"), key_label("x1"))
         user32 = ctypes.WinDLL("user32")
@@ -482,9 +525,178 @@ class AppIntegrationTests(unittest.TestCase):
         data = {**DEFAULTS, "target_mode": "ally", "target_low_key": "f5", "target_ally_key": "tab",
                 "sy_low": "z", "xl_low": "x", "ally_hx_low": "1"}
         self.ui.apply_config(data)
-        self.assertEqual(self.ui.collect_config(), data)
+        self.assertEqual(self.ui.collect_config(), {**data, **yun_flow_settings(data)})
+        self.ui.view.widgets["flow_tab_hot"].invoke()
         self.assertEqual(self.ui.view.widgets["target_before"].get(), TARGET_MODES["ally"])
         self.assertEqual(self.ui.view.widgets["target_after"].get(), TARGET_MODES["lowest"])
+
+    def test_yun_flow_tabs_keep_independent_edits_and_one_flow_enabled(self):
+        ui = self.ui
+        ui.apply_config({**DEFAULTS, "yun_whack_enabled": "1", "yun_hot_enabled": "1", "yun_manual_enabled": "1",
+                         "target_low_key": "f5", "target_ally_key": "tab"})
+        self.root.attributes("-alpha", 0)
+        self.root.deiconify()
+        self.root.update()
+        view, widgets = ui.view, ui.view.widgets
+        layout = view.displayed_layout
+        check = widgets["yun_flow_enabled"]
+        active = ui.yun_flow_id
+        widgets["flow_tab_whack"].invoke()
+        widgets["target_before"].set("沿用目标")
+        widgets["flow_tab_hot"].invoke()
+        widgets["target_after"].set(TARGET_MODES["ally"])
+        widgets["target_after"].event_generate("<<ComboboxSelected>>")
+        self.assertEqual(view.flow_settings["yun_hot_after"], "ally")
+        check.invoke()
+        widgets["flow_tab_whack"].invoke()
+        self.assertEqual(widgets["target_before"].get(), "沿用目标")
+        self.assertEqual(ui.yun_flow_id, active)
+        check.invoke()
+        widgets["flow_tab_manual"].invoke()
+        self.assertTrue(widgets["target_before"].instate(["disabled"]))
+        self.assertEqual(widgets["target_before"].get(), "手动选人")
+        self.assertTrue(widgets["target_after"].instate(["disabled"]))
+        self.assertEqual(widgets["target_after"].get(), "沿用目标")
+        self.assert_yun_flow_timeline(view)
+        check.invoke()
+        data = ui.collect_config()
+        self.assertEqual([data[f"yun_{flow}_enabled"] for flow in ("whack", "hot", "manual")], ["0", "0", "1"])
+        self.assertTrue(view.flow_enabled.get())
+        self.assertIn("至少启用一个流程", ui.status_label.cget("text"))
+        self.assertEqual(data["yun_whack_before"], "none")
+        self.assertEqual(data["yun_hot_after"], "ally")
+        for flow, expected in (("whack", ("f10", "f5", "f11")), ("hot", ("tab", "f10", "tab", "f11")),
+                               ("manual", ("f10", "f11"))):
+            steps, _, _ = app.action_for(data, data["sy1"], flow_id=flow)
+            self.assertEqual(tuple(key for key, _ in steps), expected, flow)
+        widgets["flow_tab_hot"].invoke()
+        self.assertEqual(widgets["target_after"].get(), TARGET_MODES["ally"])
+        self.assertTrue(widgets["target_after"].instate(["readonly", "!disabled"]))
+        self.root.update()
+        self.assertIs(view.displayed_layout, layout)
+        self.assert_yun_flow_timeline(view)
+
+    def test_switches_preserve_page_theme_and_config_after_layout_warms(self):
+        ui, root = self.ui, self.root
+        view, widgets = ui.view, ui.view.widgets
+        ui.apply_config({**DEFAULTS, "wanqing": "1", "ft_use_macro": "1", "foreground_guard": "1",
+                         "yun_whack_enabled": "1", "yun_hot_enabled": "0", "yun_manual_enabled": "1"})
+        root.attributes("-alpha", 0)
+        root.deiconify()
+        root.update()
+        self.wait_for_ui(lambda: len(view.layouts) == 4)
+        cached_layouts = view.layouts.copy()
+        guard = widgets["foreground_guard"]
+        switches = {"yunchang": ("yun_flow_enabled", "wanqing"), "feitian": ("ft_use_macro",), "advanced": ()}
+        for school in ("yunchang", "feitian", "yunchang"):
+            for page in (school, "advanced"):
+                with self.subTest(page=page, palette=school):
+                    ui.select_school(page)
+                    root.update()
+                    self.assertIs(view.displayed_layout, cached_layouts[page, school])
+                    for name in ("foreground_guard", *switches[page]):
+                        widget = widgets[name]
+                        self.assertEqual(widget.cget("style"), view.switch_styles[school])
+                        self.assertTrue(widget.instate(("selected", "!disabled")))
+                    ui.set_all_state(False)
+                    for name in ("foreground_guard", *switches[page]):
+                        self.assertTrue(widgets[name].instate(("selected", "disabled")))
+                        widgets[name].invoke()
+                        self.assertTrue(widgets[name].instate(("selected", "disabled")))
+                    ui.set_all_state(True)
+                    self.assertTrue(guard.instate(("selected", "!disabled")))
+        self.assertEqual(len(set(view.switch_styles.values())), 2)
+        ui.select_school("yunchang")
+        root.update()
+        for flow, selected in (("whack", True), ("hot", False), ("manual", True)):
+            widgets[f"flow_tab_{flow}"].invoke()
+            self.assertEqual(widgets["yun_flow_enabled"].instate(("selected",)), selected)
+
+    def test_switch_track_label_and_keyboard_toggle_same_live_setting(self):
+        ui, root = self.ui, self.root
+        root.attributes("-alpha", 0)
+        root.deiconify()
+        root.update()
+        root.focus_force()
+
+        def click_part(widget, part):
+            y = widget.winfo_height() // 2
+            matches = [x for x in range(widget.winfo_width()) if widget.identify(x, y).endswith(part)]
+            self.assertTrue(matches, (widget.cget("text"), part))
+            x = matches[len(matches) // 2]
+            widget.event_generate("<ButtonPress-1>", x=x, y=y)
+            widget.event_generate("<ButtonRelease-1>", x=x, y=y)
+
+        for page, name in (("yunchang", "wanqing"), ("feitian", "ft_use_macro"), ("advanced", "foreground_guard")):
+            with self.subTest(page=page, field=name):
+                ui.select_school(page)
+                root.update()
+                switch = ui.view.widgets[name]
+                self.assertEqual(ui.collect_config()[name], "0")
+                click_part(switch, ".indicator")
+                self.assertTrue(switch.instate(("selected",)))
+                self.assertEqual(ui.collect_config()[name], "1")
+                click_part(switch, "label")
+                self.assertTrue(switch.instate(("!selected",)))
+                self.assertEqual(ui.collect_config()[name], "0")
+                switch.focus_set()
+                root.update()
+                self.assertIs(root.focus_get(), switch)
+                switch.event_generate("<space>")
+                self.assertTrue(switch.instate(("selected",)))
+                self.assertEqual(ui.collect_config()[name], "1")
+                if name == "ft_use_macro":
+                    self.assertTrue(ui.cb_ft_macro_key.instate(("readonly", "!disabled")))
+                ui.set_all_state(False)
+                click_part(switch, ".indicator")
+                self.assertTrue(switch.instate(("selected", "disabled")))
+                self.assertEqual(ui.collect_config()[name], "1")
+                ui.set_all_state(True)
+
+    def test_overlay_warms_hidden_and_updates_segments_when_stopped(self):
+        ui = self.ui
+        overlay = ui.overlay
+        self.wait_for_ui(lambda: ui.prepared_overlay is not None)
+        self.assertEqual(overlay.window.state(), "withdrawn")
+        self.assertIsNotNone(overlay.plate_key)
+        flow_mode = overlay.mode_plate
+        ui.engine = MagicMock(ready=True, idle=True)
+        ui.toggle_macro()
+        self.assertIs(overlay.mode_plate, flow_mode)
+        ui.toggle_macro()
+        for flow in ("whack", "hot"):
+            widget = ui.view.widgets[f"flow_tab_{flow}"]
+            widget.invoke()
+            check = ui.view.widgets["yun_flow_enabled"]
+            if not ui.view.flow_enabled.get():
+                check.invoke()
+        self.assertEqual(overlay.last_mode[0], ("打地鼠", "铺 HoT", "手动目标"))
+        self.assertEqual(overlay.surface.itemcget(overlay.keycap_text, "text"), "未绑定")
+        self.assertTrue(overlay.stopped)
+        ui.select_school("feitian")
+        self.assertEqual(overlay.last_mode[:2], (("自动目标", "手动目标"), "自动目标"))
+
+    def test_navigation_keeps_latest_request_and_reuses_warm_pages(self):
+        self.root.geometry("1160x716+30000+30000")
+        self.root.deiconify()
+        self.root.update()
+        view = self.ui.view
+        self.wait_for_ui(lambda: len(view.layouts) == 4)
+        with patch.object(view, "_display_layout", wraps=view._display_layout) as display:
+            self.ui.select_school("feitian")
+            self.ui.select_school("advanced")
+            self.ui.select_school("yunchang")
+            self.ui.select_school("advanced")
+            self.root.update()
+            selected = view.layouts[("advanced", "yunchang")]
+            display.assert_called_once_with(selected)
+            self.assertIs(view.displayed_layout, selected)
+        old_size = view.layout_size
+        self.root.geometry("1040x690")
+        self.root.update()
+        self.assertNotEqual(view.layout_size, old_size)
+        self.assertNotIn(selected, view.layouts.values())
+        self.wait_for_ui(lambda: len(view.layouts) == 4)
 
     def test_advanced_page_roundtrip_keeps_active_school_and_dedicated_keys(self):
         self.ui.select_school("feitian")
@@ -502,7 +714,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.ui.apply_config({**DEFAULTS, "target_mode": "lowest", "target_low_key": "f5",
                               "delay_ms": "0", "target_delay_ms": "0", "loop_interval_s": "0.05"})
         timing = self.ui.view.widgets["target_after"]
-        self.ui.view.widgets["target_before"].set(TARGET_MODES["none"])
+        self.ui.view.widgets["target_before"].set("沿用目标")
         timing.set(TARGET_MODES["lowest"])
         self.ui.toggle_macro()
         self.assertTrue(timing.instate(["disabled"]))
@@ -561,7 +773,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.root.deiconify()
         self.root.update()
         view = self.ui.view
-        canvas = view.canvas
+        canvas = view.bodies["feitian"]
         labels = [canvas.itemcget(item, "text") for item in canvas.find_withtag("ink")
                   if canvas.type(item) == "text"]
         for name in ("爆发流程", "召宠", "献祭召蝶", "选择自己", "灵蛇引", "圣蝎引", "蛊虫献祭", "女娲补天", "碧蝶引"):
@@ -573,7 +785,8 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(view.widgets[field].instate(["disabled"]), macro, field)
             self.assertTrue(view.widgets["ft_self"].instate(["readonly", "!disabled"]))
             self.assertEqual(view.widgets["ft_macro_key"].instate(["disabled"]), not macro)
-            self.assertEqual(self.ui.collect_config(), {**config, "ft_use_macro": str(int(macro))})
+            self.assertEqual(self.ui.collect_config(), {**config, **yun_flow_settings(config),
+                                                        "ft_use_macro": str(int(macro))})
 
     def test_feitian_overdue_plant_waits_for_resume_and_fires_once(self):
         self.ui.apply_config({**DEFAULTS, "school": "feitian", "ft_plant": "g", "ft_burst_ms": "10"})
@@ -635,7 +848,7 @@ class AppIntegrationTests(unittest.TestCase):
         cfg = {**DEFAULTS, "school": "feitian", "ft_cw_begin": "f6", "ft_weapon": "8",
                "ft_shengshou": "9", "ft_use_macro": "1", "ft_macro_key": DEFAULTS["ft_snake"]}
         self.ui.apply_config(cfg)
-        self.assertEqual(self.ui.collect_config(), cfg)
+        self.assertEqual(self.ui.collect_config(), {**cfg, **yun_flow_settings(cfg)})
         engine = self.ui.engine = MagicMock()
         engine.idle = engine.ready = True
         self.ui.toggle_macro()
@@ -723,7 +936,9 @@ class AppIntegrationTests(unittest.TestCase):
             stopped = lifecycle.read_state(device.report)
             self.assertEqual(stopped["phase"], "restart_required")
             self.assertEqual(stopped["snapshot"], ready["snapshot"])
-            self.assertIn("再次使用", self.error.call_args.args[1])
+            self.exit_reminder.assert_called_once()
+            self.assertIn("再次使用", self.exit_reminder.call_args.args[1])
+            self.error.assert_not_called()
 
     def test_relaunch_rejects_failed_dd_handshake_without_enabling_input(self):
         error = app.DDInitializationError("DD_btn(0) 返回 0")
@@ -1004,7 +1219,9 @@ class AppIntegrationTests(unittest.TestCase):
         self.ui.events.put(("press", "z"))
         self.ui.events.put(("release", "z"))
         self.drain()
-        fake_engine.submit.assert_called_once_with("z", (("f5", 0.0), ("f10", .04), ("f11", .04)), True, 1.2, wait_for_hx=True)
+        fake_engine.submit.assert_called_once_with(
+            "z", (("f10", 0.0), ("f11", .04)), True, 1.2, wait_for_hx=True, wheel=False,
+            flow_targets=FlowTargets({"whack": ("f5", ""), "manual": ("", "")}, .04))
         fake_engine.release.assert_called_once_with("z")
 
     def test_yunchang_shows_accepted_sequence_until_an_output_error(self):
@@ -1088,9 +1305,11 @@ class AppIntegrationTests(unittest.TestCase):
         self.ui.device_session = MagicMock()
         self.ui.device_session.close.side_effect = app.RestartRequired("driver still running")
         self.ui.on_close()
-        self.error.assert_called_once_with(
-            "DD 停用需要重启", "driver still running\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。", parent=self.root
+        self.exit_reminder.assert_called_once_with(
+            self.root, "driver still running\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。",
+            accent=app.PALETTES["yunchang"][0], soft=app.PALETTES["yunchang"][1],
         )
+        self.error.assert_not_called()
         self.assertTrue(self.ui.closed)
 
     def test_missing_stop_directory_exits_after_dll_release_for_guardian_fallback(self):
@@ -1140,8 +1359,8 @@ class AppIntegrationTests(unittest.TestCase):
             self.ui.import_config()
         self.assertFalse(self.ui.macro_enabled)
         self.assertIsNone(self.ui.engine)
-        self.assertEqual(self.ui.collect_config(), imported)
-        self.save.assert_called_once_with(imported)
+        self.assertEqual(self.ui.collect_config(), {**imported, **yun_flow_settings(imported)})
+        self.save.assert_called_once_with({**imported, **yun_flow_settings(imported)})
         self.assertEqual(self.ui.hook._state.toggle, DEFAULTS["toggle"])
         self.assertEqual(self.ui.events.get_nowait(), ("error", "preserve diagnostics"))
         self.assertTrue(self.ui.events.empty())
@@ -1246,7 +1465,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.ui.toggle_macro()
         fake_engine.recover.assert_called_once()
         self.assertFalse(self.ui.macro_enabled)
-        self.assertEqual(self.ui.pending_enable_config, DEFAULTS)
+        self.assertEqual(self.ui.pending_enable_config, {**DEFAULTS, **yun_flow_settings(DEFAULTS)})
         self.assertEqual(str(self.ui.cb_sy1.cget("state")), "disabled")
         fake_engine.ready = True
         self.ui.events.put(("recovered", ""))
@@ -1295,7 +1514,7 @@ class AppIntegrationTests(unittest.TestCase):
     def test_foreground_protection_roundtrip_and_focus_loss_stops_output(self):
         cfg = {**DEFAULTS, "foreground_guard": "1"}
         self.ui.apply_config(cfg)
-        self.assertEqual(self.ui.collect_config(), cfg)
+        self.assertEqual(self.ui.collect_config(), {**cfg, **yun_flow_settings(cfg)})
         guard = MagicMock()
         guard.allows_output.return_value = True
         self.ui.foreground_guard = guard
@@ -1346,7 +1565,7 @@ class ConfigurationLoadFailureTests(unittest.TestCase):
             expected = {**DEFAULTS, "sy1": "z", "delay_ms": "350"}
             app.write_config_file(profile, expected)
             with patch.object(app, "BUNDLED_CONFIG_FILE", bundle), patch.object(app, "CONFIG_FILE", profile):
-                self.assertEqual(app.load_config(), expected)
+                self.assertEqual(app.load_config(), {**expected, **yun_flow_settings(expected)})
 
     def test_malformed_bundle_without_valid_profile_is_not_silently_ignored(self):
         with TemporaryDirectory(prefix="yanzi-config-test-") as folder:

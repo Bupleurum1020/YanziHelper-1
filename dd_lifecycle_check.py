@@ -13,6 +13,7 @@ import traceback
 
 from dd_device import DDDeviceController, RestartRequired
 from dd_lifecycle import DDDriverSession, ProcessHandles, write_state
+from exit_reminder import TITLE as EXIT_REMINDER_TITLE
 
 
 def run(report_path):
@@ -51,6 +52,13 @@ def run(report_path):
         module.play_sound = lambda *args: None
         dialogs = []
         module.messagebox.showerror = lambda title, message, **kw: dialogs.append(f"{title}: {message}")
+
+        def record_exit_reminder(parent, message, *, accent, soft):
+            dialogs.append(f"{EXIT_REMINDER_TITLE}: {message}")
+            return False
+
+        module.exit_reminder_disabled = lambda path: False
+        module.ask_exit_restart_reminder = record_exit_reminder
         root = tk.Tk()
         root.withdraw()
         ui = module.YanziHelper(root, driver, start_listener=False, device_session=session)
@@ -62,7 +70,7 @@ def run(report_path):
                 raise TimeoutError("Application close timed out")
             time.sleep(.02)
         report["dialogs"] = dialogs
-        if dialogs and any("DD 停用需要重启" not in message for message in dialogs):
+        if dialogs and any(EXIT_REMINDER_TITLE not in message for message in dialogs):
             raise RuntimeError("; ".join(dialogs))
         report["after_close"] = controller.backend.snapshot()
         if dialogs:

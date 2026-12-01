@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # YH-ORIGIN: Yukki / ssyb | UI-01 | publication trace; see NOTICE.md.
 import configparser
+import os
 import queue
 import sys
 import threading
@@ -11,24 +12,29 @@ from contextlib import contextmanager
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from app_config import (DEFAULTS, FEITIAN_GROUPS, TARGET_MODES, action_for, cw_finisher, feitian_steps,
-                        hotkey_sets, key_label, normalize_key, read_config_file,
-                        target_slots, validate_config, write_config_file)
+from app_config import (DEFAULTS, FEITIAN_GROUPS, TARGET_MODES, YUN_FLOW_DEFAULTS, YUN_FLOW_LABELS,
+                        action_for, cw_finisher, disable_exit_reminder, enabled_yun_flows, exit_reminder_disabled,
+                        feitian_steps, hotkey_sets, key_label,
+                        next_yun_flow, normalize_key, read_config_file, validate_config, write_config_file,
+                        yun_flow_settings, yun_target_keys, yun_target_slots)
+from exit_reminder import ask_exit_restart_reminder
 from key_capture import KeyCapture
 from keyboard_hook import InputEvents, KeyboardHook, WHEEL_KEYS
-from desktop_ui import DesktopUI, StatusOverlay, configure_display
-from macro_engine import MacroEngine, PeriodicKey
+from desktop_ui import PALETTES, DesktopUI, StatusOverlay, configure_display
+from macro_engine import FlowTargets, MacroEngine, PeriodicKey
 from pydd import DDError, DDInitializationError, PyDD
 from foreground_guard import ForegroundGuard
 from dd_lifecycle import APP_MUTEX, DDDriverSession, ProcessHandles, StopRequestError, ensure_administrator, run_guardian
 from dd_device import (SERVICE, SERVICE_RUNNING, SERVICE_STOPPED, EnableRestartRequired,
                        InstallationRestartRequired, RestartRequired)
 
-APP_VERSION = "v2.02.2"
+APP_VERSION = "v2.02.5"
 BASE_DIR = Path(__file__).resolve().parent
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BASE_DIR
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
 CONFIG_FILE = APP_DIR / "config.ini"
+LOCAL_PREFERENCES_FILE = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+                          / "YanziHelper" / "preferences.ini")
 BUNDLED_CONFIG_FILE = RESOURCE_DIR / "config.example.ini"
 DD_DLL = RESOURCE_DIR / "ddhid.63340.dll"
 COLOR_TITLE, COLOR_STOP, COLOR_RUN = "#654470", "#8b424d", "#246452"
@@ -38,8 +44,8 @@ FEITIAN_OVERLAY_STATUS = {1: "常态刷血", 2: "召宠", 3: "献祭并召蝶", 
 def load_config():
     if CONFIG_FILE.exists():
         external = read_config_file(CONFIG_FILE)
-        cfg = {**DEFAULTS, **external}
-        if DEFAULTS.keys() - external.keys():
+        cfg = {**DEFAULTS, **external, **yun_flow_settings(external)}
+        if cfg.keys() - external.keys():
             write_config_file(CONFIG_FILE, cfg, preserve=True)
         return cfg
     cfg = validate_config(read_config_file(BUNDLED_CONFIG_FILE))
@@ -76,7 +82,11 @@ class YanziHelper:
         self.dd_binding = None
         self.device_close_deadline = None
         self.engine = None
-        self.manual_target = False
+        self._feitian_manual_target = False
+        self.yun_flow_id = None
+        self.yun_progress = None
+        self.applying_config = False
+        self.prepared_overlay = None
         self.selection_keys = ()
         self.flow_steps = ()
         self.overlay_step = None
@@ -98,7 +108,7 @@ class YanziHelper:
         self.active_config = dict(DEFAULTS)
         self.all_combos, self.all_entries, self.config_buttons = [], [], []
         self.key_combos, self.entries = {}, {}
-        self.cfg = dict(DEFAULTS)
+        self.cfg = {**DEFAULTS, **YUN_FLOW_DEFAULTS}
         config_error = ""
         try:
             self.cfg = load_config()
@@ -108,13 +118,9 @@ class YanziHelper:
         self.overlay = StatusOverlay(root)
         self.overlay.apply_settings(self.cfg)
         root.title(f"妍姿助手 {APP_VERSION}")
-        icon = RESOURCE_DIR / "24983.png"
-        if icon.exists():
-            try:
-                root.iconphoto(False, tk.PhotoImage(file=str(icon)))
-            except tk.TclError:
-                pass
         self.view = DesktopUI(self, RESOURCE_DIR)
+        # Set the startup geometry before iconbitmap creates the native window.
+        root.iconbitmap(str(RESOURCE_DIR / "assets" / "app-icon.ico"))
         self.key_capture = KeyCapture(self)
         for field, box in self.key_combos.items():
             self.key_capture.bind(box, field)
@@ -166,13 +172,9 @@ class YanziHelper:
         data = {key: normalize_key(cb.get()) for key, cb in self.key_combos.items()}
         data.update({key: value.get().strip() for key, value in self.view.entry_values.items()})
         data.update(self.overlay.settings())
-        labels = {label: key for key, label in TARGET_MODES.items()}
-        slots = tuple(labels.get(value, value) for value in
-                      (self.view.widgets[field].get() for field in ("target_before", "target_after")))
+        data.update(self.view.collect_yun_flow_settings())
         for field in ("target_mode", "ally_hx_low", "target_before", "target_after"):
-            data[field] = self.cfg[field]
-        if slots != target_slots(data):
-            data["target_before"], data["target_after"] = slots
+            data[field] = self.cfg.get(field, DEFAULTS[field])
         data["foreground_guard"] = "1" if self.foreground_guard_enabled.get() else "0"
         data["school"] = self.view.school
         data["wanqing"] = "1" if self.wanqing.get() else "0"
@@ -180,25 +182,30 @@ class YanziHelper:
         data["ft_use_macro"] = "1" if self.use_game_macro.get() else "0"
         return data
 
-    def apply_config(self, data):
+    def apply_config(self, data, *, prefer_legacy_auto=False):
         self.key_capture.cancel()
-        merged = {**DEFAULTS, **data}
+        merged = {**DEFAULTS, **data, **yun_flow_settings(data)}
         self.cfg = merged
-        self.overlay.apply_settings(merged)
-        self.view.select(merged["school"])
-        if merged["advanced_open"] == "1":
-            self.view.select("advanced")
-        self.use_game_macro.set(merged["ft_use_macro"] == "1")
-        self.wanqing.set(merged["wanqing"] == "1")
-        self.update_macro_fields()
-        for key, cb in self.key_combos.items():
-            cb.set(key_label(merged[key]))
-        for key, entry in self.entries.items():
-            entry.delete(0, tk.END)
-            entry.insert(0, merged[key])
-        for field, slot in zip(("target_before", "target_after"), target_slots(merged)):
-            self.view.widgets[field].set(TARGET_MODES.get(slot, slot))
-        self.foreground_guard_enabled.set(merged["foreground_guard"] == "1")
+        if not self.macro_enabled and (prefer_legacy_auto or not (YUN_FLOW_DEFAULTS.keys() & data.keys())):
+            self.yun_flow_id = None
+        self.applying_config = True
+        try:
+            self.overlay.apply_settings(merged)
+            self.view.select(merged["school"])
+            if merged["advanced_open"] == "1":
+                self.view.select("advanced")
+            self.use_game_macro.set(merged["ft_use_macro"] == "1")
+            self.wanqing.set(merged["wanqing"] == "1")
+            self.update_macro_fields()
+            for key, cb in self.key_combos.items():
+                cb.set(key_label(merged[key]))
+            for key, entry in self.entries.items():
+                entry.delete(0, tk.END)
+                entry.insert(0, merged[key])
+            self.view.apply_yun_flow_settings(merged)
+            self.foreground_guard_enabled.set(merged["foreground_guard"] == "1")
+        finally:
+            self.applying_config = False
         self.saved_settings = self.collect_config()
         self.refresh_hotkey_cache(clear_inputs=True)
 
@@ -244,9 +251,10 @@ class YanziHelper:
                 data = read_config_file(Path(path))
                 if not data:
                     raise ValueError("这个 INI 文件里没有可用的 [SETTINGS] 配置。")
+                legacy = not (YUN_FLOW_DEFAULTS.keys() & data.keys())
                 data = validate_config(data)
                 save_config(data)
-                self.apply_config(data)
+                self.apply_config(data, prefer_legacy_auto=legacy)
                 self.config_load_failed = False
             except (ValueError, OSError, configparser.Error, UnicodeError) as exc:
                 messagebox.showerror("导入配置", str(exc), parent=self.root)
@@ -270,12 +278,14 @@ class YanziHelper:
     def refresh_save_reminder(self):
         current = self.collect_config()
         self.view.mark_settings_changed(not self.closing and current != self.saved_settings)
+        self.refresh_stopped_overlay(current)
         return current
 
     def refresh_hotkey_cache(self, *, clear_inputs=False, clear_wheel=False):
         current = self.refresh_save_reminder()
         cfg = self.active_config if self.macro_enabled else current
-        wheel_controls = {cfg["overlay_toggle"]}
+        switch_key = self.flow_switch_key(cfg)
+        wheel_controls = {switch_key}
         if cfg["school"] == "feitian":
             toggle = cfg["ft_toggle"]
             suppressed, watched = {cfg["ft_begin"], cfg["ft_confirm"]}, set()
@@ -285,8 +295,8 @@ class YanziHelper:
         else:
             toggle = cfg["toggle"]
             suppressed, watched = hotkey_sets(cfg)
-        if cfg["overlay_toggle"]:
-            suppressed.add(cfg["overlay_toggle"])
+        if switch_key:
+            suppressed.add(switch_key)
         capture = self.key_capture.active
         suspended = self.profile_dialog_active or capture or self.closing
         self.hook.configure("" if suspended else toggle, suppressed, watched,
@@ -300,8 +310,6 @@ class YanziHelper:
         self.macro_enabled = False
         if self.closing:
             self.overlay.hide()
-        else:
-            self.overlay.show_stopped()
         self.pending_enable_config = None
         self.device_rearm = False
         self.stop_error = error
@@ -469,44 +477,119 @@ class YanziHelper:
             self.device_session = None
             self.stop_macro()
 
+    @property
+    def manual_target(self):
+        school = self.active_config["school"] if self.macro_enabled else self.view.school
+        return self._feitian_manual_target if school == "feitian" else self.yun_flow_id == "manual"
+
+    @manual_target.setter
+    def manual_target(self, manual):
+        self._feitian_manual_target = manual
+
     def skip_target_key(self, key):
-        return self.manual_target and key in self.selection_keys
+        return self._feitian_manual_target and key in self.selection_keys
+
+    @staticmethod
+    def flow_switch_key(cfg):
+        return cfg["overlay_toggle"] if cfg["school"] == "feitian" or len(enabled_yun_flows(cfg)) > 1 else ""
+
+    def select_yun_flow(self, enabled):
+        if self.yun_flow_id not in enabled:
+            self.yun_flow_id = next_yun_flow(enabled, self.yun_flow_id)
 
     def switch_target_mode(self):
-        if self.macro_enabled:
-            self.manual_target = not self.manual_target
-            self.update_overlay()
+        if not self.macro_enabled:
+            return
+        cfg = self.active_config
+        if cfg["school"] == "feitian":
+            self._feitian_manual_target = not self._feitian_manual_target
+        else:
+            enabled = enabled_yun_flows(cfg)
+            if len(enabled) <= 1:
+                return
+            self.yun_flow_id = next_yun_flow(enabled, self.yun_flow_id)
+            self.engine.set_flow(self.yun_flow_id)
+        self.update_overlay()
+
+    def refresh_stopped_overlay(self, cfg):
+        if self.macro_enabled or self.closing or self.applying_config:
+            return
+        content = self.stopped_overlay_content(cfg)
+        if content is None:
+            return
+        if self.overlay.window.state() == "withdrawn":
+            if self.prepared_overlay != content:
+                self.view.request_overlay_warm()
+            return
+        slots, manual, options = content
+        self.overlay.show(slots, manual, "助手已停止", stopped=True, **options)
+
+    def prepare_overlay(self):
+        if self.macro_enabled or self.closing or self.applying_config or self.overlay.window.state() != "withdrawn":
+            return
+        content = self.stopped_overlay_content(self.collect_config())
+        if content is not None and content != self.prepared_overlay:
+            slots, manual, options = content
+            self.overlay.prepare(slots, manual, **options)
+            self.prepared_overlay = content
+
+    def stopped_overlay_content(self, cfg):
+        enabled = enabled_yun_flows(cfg)
+        self.select_yun_flow(enabled)
+        if cfg["school"] == "yunchang":
+            if enabled:
+                return self.yun_flow(cfg), self.yun_flow_id == "manual", self.yun_overlay_options(cfg)
+            return None
+        slots = [label for field, label, _ in FEITIAN_GROUPS[1]
+                 if field != "ft_target_key" or not self._feitian_manual_target]
+        if cfg["ft_plant"]:
+            slots.append("迷仙引梦")
+        return slots, self._feitian_manual_target, {"hotkey": cfg["overlay_toggle"], "school": "feitian"}
+
+    def yun_overlay_options(self, cfg):
+        enabled = enabled_yun_flows(cfg)
+        return {"flow_label": YUN_FLOW_LABELS[self.yun_flow_id],
+                "flow_labels": tuple(YUN_FLOW_LABELS[flow] for flow in enabled), "switchable": len(enabled) > 1,
+                "hotkey": cfg["overlay_toggle"], "school": "yunchang"}
+
+    def show_yun_overlay(self, cfg, status):
+        progress = self.yun_progress
+        slots = self.yun_flow(cfg, self.yun_trigger)
+        if progress and len(progress) > 2:
+            if progress[2]:
+                slots[0] = slots[2] = "保留目标"
+            elif progress[1] in (0, 2):
+                selectors = {cfg["target_low_key"]: TARGET_MODES["lowest"],
+                             cfg["target_ally_key"]: TARGET_MODES["ally"]}
+                slots[progress[1]] = selectors.get(progress[3], slots[progress[1]])
+        self.overlay.show(slots, self.yun_flow_id == "manual", status, self.overlay_step,
+                          protecting=self.waiting_hx, **self.yun_overlay_options(cfg))
 
     def update_overlay(self):
-        if self.active_config["school"] == "yunchang":
-            slots = [("手动选人" if self.manual_target and i in (0, 2) and label != "保留目标" else label)
-                     for i, (_, label) in enumerate(self.flow_steps)]
-            status = "运行中" if self.yun_trigger else "等待触发"
+        cfg = self.active_config
+        if cfg["school"] == "yunchang":
+            status = "回雪二段保护" if self.waiting_hx else "运行中" if self.yun_trigger else "等待触发"
             if self.queued_trigger:
-                status += " · 二段后接" + self.yun_flow(self.queued_trigger)[1][1]
-            if self.waiting_hx:
-                status = "回雪二段保护" + ((" · 接" + self.yun_flow(self.queued_trigger)[1][1])
-                                          if self.queued_trigger else "")
-            self.overlay.show(slots, self.manual_target, status, self.overlay_step,
-                              hotkey=self.active_config["overlay_toggle"], protecting=self.waiting_hx,
-                              school="yunchang")
+                status += (" · 接" if self.waiting_hx else " · 二段后接") + self.yun_flow(cfg, self.queued_trigger)[1]
+            self.show_yun_overlay(cfg, status)
         else:
             shown = [(i, label) for i, (key, label) in enumerate(self.flow_steps)
                      if not self.skip_target_key(key)]
             active = next((j for j, (i, _) in enumerate(shown) if i == self.overlay_step), None)
             status = FEITIAN_OVERLAY_STATUS[self.ft_phase]
-            self.overlay.show([label for _, label in shown], self.manual_target, status, active,
-                              hotkey=self.active_config["overlay_toggle"], school="feitian")
+            self.overlay.show([label for _, label in shown], self._feitian_manual_target, status, active,
+                              hotkey=cfg["overlay_toggle"], school="feitian")
 
-    def yun_flow(self, trigger=None):
-        cfg = self.active_config
-        before, after = target_slots(cfg, bool(trigger and trigger in (cfg["sy_low"], cfg["xl_low"])))
+    def yun_flow(self, cfg, trigger=None):
+        dedicated = bool(trigger and trigger in (cfg["sy_low"], cfg["xl_low"]))
+        before, after = yun_target_slots(cfg, self.yun_flow_id, dedicated)
         skill = "GCD 技能"
         for prefix, label in (("sy", "上元"), ("xl", "翔舞"), ("fx", "风袖"), ("wm", "王母"), ("bl", "婆罗门")):
             if trigger and trigger in (cfg[prefix + "1"], cfg.get(prefix + "_low")):
                 skill = label
                 break
-        return (("", TARGET_MODES[before]), ("", skill), ("", TARGET_MODES[after]), ("", "回雪"))
+        targets = {**TARGET_MODES, "none": "手动选人" if self.yun_flow_id == "manual" else "沿用目标"}
+        return [targets.get(before, targets["none"]), skill, targets.get(after, targets["none"]), "回雪"]
 
     def enable_config(self, cfg):
         if not self.foreground_guard.allows_output():
@@ -516,7 +599,10 @@ class YanziHelper:
         self.active_config = cfg
         self.overlay_step = self.overlay_snapshot = None
         self.waiting_hx = False
-        fields = ("ft_target_key", "ft_self") if cfg["school"] == "feitian" else ("target_low_key", "target_ally_key")
+        if cfg["school"] == "yunchang":
+            self.select_yun_flow(enabled_yun_flows(cfg))
+            self.engine.set_flow(self.yun_flow_id)
+        fields = ("ft_target_key", "ft_self") if cfg["school"] == "feitian" else ()
         self.selection_keys = tuple(cfg[field] for field in fields if cfg[field])
         self.macro_enabled = True
         self.refresh_hotkey_cache(clear_wheel=True)
@@ -527,7 +613,7 @@ class YanziHelper:
             self.start_feitian_phase(1)
         else:
             self.yun_trigger = self.queued_trigger = None
-            self.flow_steps = self.yun_flow()
+            self.yun_progress = None
             self.update_overlay()
         play_sound("start.wav")
 
@@ -595,6 +681,25 @@ class YanziHelper:
             status += f"，已提交 {sequence}"
         self.status_label.config(text=status, fg=COLOR_RUN)
 
+    def submit_yun_action(self, trigger, wheel):
+        cfg = self.active_config
+        action = action_for(cfg, trigger, flow_id="manual")
+        if action is None:
+            return
+        steps, repeat, interval = action
+        keys = {flow: yun_target_keys(cfg, flow, trigger) for flow in enabled_yun_flows(cfg)}
+        targets = FlowTargets(keys, float(cfg["target_delay_ms"]) / 1000)
+        options = {}
+        if cfg["wanqing"] == "1":
+            options["skill_key"] = steps[0][0]
+            if trigger == cfg["fx1"]:
+                options["keep_after"] = cfg["xl2"]
+                options["kept_steps"] = steps
+        if self.engine.submit(trigger, steps, repeat and not wheel, interval, wait_for_hx=True,
+                              flow_targets=targets, wheel=wheel, **options):
+            submitted = () if "kept_steps" in options else action_for(cfg, trigger, flow_id=self.yun_flow_id)[0]
+            self.show_submission(trigger, submitted)
+
     def refresh_overlay_progress(self):
         snapshot = self.engine.overlay_state()
         if not isinstance(snapshot, tuple) or snapshot == self.overlay_snapshot:
@@ -605,23 +710,17 @@ class YanziHelper:
         if self.active_config["school"] == "yunchang":
             self.yun_trigger = progress[0] if progress else current
             self.queued_trigger = queued or (current if current != self.yun_trigger else None)
-            self.flow_steps = self.yun_flow(self.yun_trigger)
+            self.yun_progress = progress
             if progress:
                 cfg = self.active_config
                 is_wanqing_fengxiu = cfg["wanqing"] == "1" and progress[0] == cfg["fx1"]
-                if len(progress) == 3 and progress[2]:
-                    self.flow_steps = (("", "保留目标"), self.flow_steps[1], ("", "保留目标"), self.flow_steps[3])
+                if len(progress) > 2 and progress[2]:
                     self.overlay_step = (1, 3)[progress[1]]
                     self.show_submission(progress[0], ((cfg["fx2"], 0), (cfg["hx2"], 0)))
-                    self.update_overlay()
-                    return
-                if is_wanqing_fengxiu:
-                    self.show_submission(progress[0], action_for(cfg, progress[0])[0])
-                # The executable sequence omits empty target slots. Two slots may
-                # use the same key, so map by sequence position, not by key name.
-                positions = [i for i, (_, label) in enumerate(self.flow_steps)
-                             if i in (1, 3) or label != TARGET_MODES["none"]]
-                self.overlay_step = positions[progress[1]]
+                else:
+                    self.overlay_step = progress[1]
+                    if is_wanqing_fengxiu:
+                        self.show_submission(progress[0], action_for(cfg, progress[0], flow_id=self.yun_flow_id)[0])
         elif progress:
             trigger, index = progress
             phase = self.ft_phase
@@ -691,24 +790,12 @@ class YanziHelper:
                 cfg = self.active_config if self.macro_enabled else self.collect_config()
                 if value == cfg["ft_toggle" if cfg["school"] == "feitian" else "toggle"]:
                     self.toggle_macro()
-                elif self.macro_enabled and value == cfg["overlay_toggle"]:
+                elif self.macro_enabled and value == self.flow_switch_key(cfg):
                     self.switch_target_mode()
                 elif self.macro_enabled and cfg["school"] == "feitian":
                     self.feitian_press(value)
                 elif self.macro_enabled:
-                    action = action_for(self.active_config, value)
-                    if action:
-                        steps, repeat, interval = action
-                        options = {"wheel": True} if wheel_skill else {}
-                        if wheel_skill:
-                            repeat = False
-                        if cfg["wanqing"] == "1":
-                            options["skill_key"] = next(key for key, _ in steps if key not in self.selection_keys)
-                            if value == cfg["fx1"]:
-                                options["keep_after"] = cfg["xl2"]
-                                options["kept_steps"] = ((cfg["fx2"], 0), (cfg["hx2"], float(cfg["delay_ms"]) / 1000))
-                        if self.engine.submit(value, steps, repeat, interval, wait_for_hx=True, **options):
-                            self.show_submission(value, () if "kept_steps" in options else steps)
+                    self.submit_yun_action(value, wheel_skill)
             elif event == "release" and self.engine:
                 self.engine.release(value)
         # A queued stop or focus loss must clear output authorization before
@@ -758,6 +845,17 @@ class YanziHelper:
             messagebox.showerror("配置保存失败", f"{exc}\n本次编辑未保存，已有配置文件会保留。程序将继续退出。", parent=self.root)
         self.finish_close()
 
+    def show_exit_restart_reminder(self, error):
+        if exit_reminder_disabled(LOCAL_PREFERENCES_FILE):
+            return
+        message = f"{error}\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。"
+        accent, soft, *_ = PALETTES[self.view.school]
+        if ask_exit_restart_reminder(self.root, message, accent=accent, soft=soft):
+            try:
+                disable_exit_reminder(LOCAL_PREFERENCES_FILE)
+            except (OSError, configparser.Error, UnicodeError) as exc:
+                messagebox.showerror("保存退出提醒设置失败", str(exc), parent=self.root)
+
     def finish_close(self):
         hook_stopped = self.hook.close(timeout=0.1)
         engine_stopped = self.engine is None or self.engine.close(timeout=0.1)
@@ -798,9 +896,7 @@ class YanziHelper:
             except EnableRestartRequired as exc:
                 messagebox.showerror("DD 启用需要重启", str(exc), parent=self.root)
             except RestartRequired as exc:
-                messagebox.showerror("DD 停用需要重启",
-                                     f"{exc}\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。",
-                                     parent=self.root)
+                self.show_exit_restart_reminder(exc)
             except InstallationRestartRequired as exc:
                 messagebox.showerror("DD 安装需要重启", str(exc), parent=self.root)
             except DDError as exc:

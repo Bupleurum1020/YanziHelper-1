@@ -16,6 +16,14 @@ class PeriodicKey:
     due_at: float
 
 
+@dataclass(frozen=True)
+class FlowTargets:
+    """Optional selectors around the two skill steps, looked up at dispatch."""
+
+    keys: dict[str, tuple[str, str]]
+    select_delay: float
+
+
 @dataclass
 class _Sequence:
     token: int
@@ -33,6 +41,7 @@ class _Sequence:
     keep_after: str = ""
     kept_steps: tuple[tuple[str, float], ...] = ()
     keeping_target: bool = False
+    flow_targets: FlowTargets | None = None
 
 
 class _OutputBlocked(Exception):
@@ -80,6 +89,7 @@ class MacroEngine:
         self._recent_hx_since = 0.0
         self._last_skill = ""
         self._progress = None
+        self._flow_id = "manual"
         self._held: set[str] = set()
         self._pending: _Sequence | None = None
         self._deferred: _Sequence | None = None
@@ -115,6 +125,11 @@ class MacroEngine:
             return (current.trigger if current else None,
                     self._deferred.trigger if self._deferred else None)
 
+    def set_flow(self, flow_id: str) -> None:
+        """Apply the flow to selectors that have yet to commit, including deferred work."""
+        with self._condition:
+            self._flow_id = flow_id
+
     def wheel_is_protected_at(self, when: float) -> bool:
         """Whether a detent received at `when` already had a round ahead of it."""
         with self._condition:
@@ -136,10 +151,12 @@ class MacroEngine:
                 next_round = current
             dispatched = None
             if progress:
-                sequence, index = progress
+                sequence, index, key = progress
                 dispatched = (sequence.trigger, index)
                 if sequence.keeping_target:
                     dispatched += (True,)
+                elif sequence.flow_targets is not None:
+                    dispatched += (False, key)
             return (current.trigger if current else None,
                     next_round.trigger if next_round else None,
                     dispatched, waiting)
@@ -152,6 +169,7 @@ class MacroEngine:
         interval: float = 1.2,
         *, periodic: PeriodicKey | None = None, wait_for_hx: bool = False, wheel: bool = False,
         skill_key: str = "", keep_after: str = "", kept_steps: tuple[tuple[str, float], ...] = (),
+        flow_targets: FlowTargets | None = None,
     ) -> bool:
         """Queue the new sequence and return whether it was accepted."""
         trigger = trigger.strip().lower()
@@ -188,7 +206,7 @@ class MacroEngine:
                 self._token += 1
             request = _Sequence(self._token, trigger, normalized, repeat, interval, selected_at=now,
                                 periodic=periodic, wait_for_hx=wait_for_hx or wheel, wheel=wheel, skill_key=skill_key,
-                                keep_after=keep_after, kept_steps=kept_steps)
+                                keep_after=keep_after, kept_steps=kept_steps, flow_targets=flow_targets)
             if defer:
                 self._deferred = request
             else:
@@ -320,7 +338,8 @@ class MacroEngine:
                 self._condition.wait(min(remaining, threading.TIMEOUT_MAX))
             return False
 
-    def _send_step(self, sequence: _Sequence, key: str, first: bool, index: int) -> bool:
+    def _send_step(self, sequence: _Sequence, key: str | None, first: bool, index: int) -> bool | None:
+        """Return True on output, None for a skipped step, and False on cancellation."""
         # Yukki / ssyb [MAC-02]: commit under the dispatch lock before native output.
         # This gate is also used to confirm stop completion. Final validation
         # and the complete down/up pair are one committed dispatch operation.
@@ -332,21 +351,22 @@ class MacroEngine:
             try:
                 if self._output_allowed is not None and not self._output_allowed():
                     raise _OutputBlocked("目标窗口已切换，宏已停止")
-                # A foreground check may itself yield to a cancellation.
+                skipped = key is not None and self._skip_key is not None and self._skip_key(key)
+                # A foreground or skip check may itself yield to a cancellation.
                 with self._condition:
                     if self._cancelled_locked(sequence, first):
                         return False
-                if self._skip_key is None or not self._skip_key(key):
+                    if key is None:
+                        key = sequence.flow_targets.keys[self._flow_id][index // 2]
+                    if not key or skipped:
+                        return None
+                    self._progress = (sequence, index, key)
+                    generation = self._stop_generation
+                self._dd.key_press(key)
+                if key == sequence.skill_key:
                     with self._condition:
-                        if self._cancelled_locked(sequence, first):
-                            return False
-                        self._progress = (sequence, index)
-                        generation = self._stop_generation
-                    self._dd.key_press(key)
-                    if key == sequence.skill_key:
-                        with self._condition:
-                            if generation == self._stop_generation:
-                                self._last_skill = key
+                        if generation == self._stop_generation:
+                            self._last_skill = key
                 return True
             except _OutputBlocked:
                 raise
@@ -360,6 +380,19 @@ class MacroEngine:
                 with self._condition:
                     self._dispatching = False
 
+    def _execute_flow_round(self, sequence: _Sequence, first: bool) -> bool:
+        (skill, first_delay), (hx, hx_delay) = sequence.steps
+        select_delay = sequence.flow_targets.select_delay
+        selected = self._send_step(sequence, None, first, 0)
+        if selected is False or not self._wait(sequence, first_delay + (select_delay if selected else 0), first):
+            return False
+        if self._send_step(sequence, skill, first, 1) is False or not self._wait(sequence, hx_delay, first):
+            return False
+        selected = self._send_step(sequence, None, first, 2)
+        if selected is False or (selected and not self._wait(sequence, select_delay, first)):
+            return False
+        return self._send_step(sequence, hx, first, 3) is not False
+
     def _execute(self, sequence: _Sequence) -> None:
         first = True
         with self._condition:
@@ -370,16 +403,20 @@ class MacroEngine:
         while True:
             periodic = sequence.periodic
             if periodic is not None and time.monotonic() >= periodic.due_at:
-                if not self._send_step(sequence, periodic.key, first, -1):
+                if self._send_step(sequence, periodic.key, first, -1) is False:
                     return
                 periodic.due_at = time.monotonic() + periodic.interval
                 if not self._wait(sequence, sequence.interval, first):
                     return
-            for index, (key, delay) in enumerate(steps):
-                if not self._wait(sequence, delay, first):
+            if sequence.flow_targets is not None and not sequence.keeping_target:
+                if not self._execute_flow_round(sequence, first):
                     return
-                if not self._send_step(sequence, key, first, index):
-                    return
+            else:
+                for index, (key, delay) in enumerate(steps):
+                    if not self._wait(sequence, delay, first):
+                        return
+                    if self._send_step(sequence, key, first, index) is False:
+                        return
             with self._condition:
                 sequence.completed_round = True
                 remaining = sequence.interval

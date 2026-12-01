@@ -86,6 +86,7 @@ class ShortcutDropdownTests(unittest.TestCase):
         self.show_window()
         box = self.begin_capture("toggle")
         capture = self.ui.key_capture
+        self.assertEqual(str(box.cget("style")), "yunchang.Capture.TCombobox")
         self.assertEqual(capture._key_press(SimpleNamespace(widget=box, keycode=27, keysym="Escape")), "break")
         self.assertFalse(capture.active)
         self.assertEqual(box.get(), "F3")
@@ -107,6 +108,31 @@ class ShortcutDropdownTests(unittest.TestCase):
             self.assertEqual(capture._key_press(key), "break")
             self.assertEqual(capture._key_release(key), "break")
             self.assertEqual(box.get(), "")
+
+    def test_windows_num_lock_allows_letters_and_preserves_keypad_virtual_keys(self):
+        if not self.ui.key_capture.windows:
+            self.skipTest("requires Windows Tk virtual-key events")
+        self.show_window()
+        for value, state in (("e", 0), ("1", 0x8), ("num1", 0x8), ("e", 0x8)):
+            with self.subTest(value=value, state=state):
+                box = self.begin_capture("toggle")
+                box.event_generate("<KeyPress>", keycode=VK_CODES[value], state=state)
+                box.event_generate("<KeyRelease>", keycode=VK_CODES[value], state=state)
+                self.assertFalse(self.ui.key_capture.active)
+                self.assertEqual(self.ui.collect_config()["toggle"], value)
+
+    def test_capture_keeps_rejecting_modified_keys(self):
+        self.show_window()
+        capture = self.ui.key_capture
+        box = self.begin_capture("toggle")
+        for windows, states in ((True, (0x9, 0xC, 0x20008)), (False, (0x1, 0x4, 0x8, 0x20000))):
+            with patch.object(capture, "windows", windows):
+                for state in states:
+                    with self.subTest(windows=windows, state=state):
+                        event = SimpleNamespace(widget=box, keycode=VK_CODES["e"], keysym="e", state=state)
+                        self.assertEqual(capture._key_press(event), "break")
+                        self.assertTrue(capture.active)
+                        self.assertEqual(box.get(), "F3")
 
     def test_mouse_capture_is_consumed_and_canceled_on_focus_page_or_profile(self):
         ui = self.ui
@@ -319,16 +345,18 @@ class ShortcutDropdownTests(unittest.TestCase):
         choose("toggle", "F6")
         self.assertTrue(ui.view.save_shimmer.items)
         self.assertIsNotNone(ui.view.save_shimmer.track)
-        self.assertEqual(str(ui.view.widgets["save"].cget("style")), "Unsaved.TButton")
+        self.assertEqual(str(ui.view.widgets["save"].cget("style")), "yunchang.Unsaved.TButton")
         self.assertEqual(ui.hook._state.toggle, "f6")
         choose("toggle", "F3")
         self.assertFalse(ui.view.save_shimmer.items)
         self.assertIsNone(ui.view.save_shimmer.track)
-        self.assertEqual(str(ui.view.widgets["save"].cget("style")), "Primary.TButton")
+        self.assertEqual(str(ui.view.widgets["save"].cget("style")), "yunchang.Primary.TButton")
         ui.select_school("advanced")
         choose("sy_low", "Z")
         ui.select_school("feitian")
-        with patch.object(app.messagebox, "showerror") as error:
+        self.root.update()
+        with (patch.object(app, "save_config", side_effect=OSError("simulated write failure")),
+              patch.object(app.messagebox, "showerror") as error):
             ui.save_current_config()
             error.assert_called_once()
         self.assertTrue(ui.view.save_shimmer.items)

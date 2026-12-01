@@ -17,11 +17,14 @@
 !/desktop_ui.py
 !/desktop_art.py
 !/key_capture.py
+!/exit_reminder.py
+!/switch_style.py
 !/assets/
 /assets/*
 !/assets/yunshang.png
 !/assets/feitian.png
 !/assets/brand.png
+!/assets/app-icon.ico
 !/assets/keybinding-guide.png
 !/app_config.py
 !/app_selftest.py
@@ -46,6 +49,9 @@
 !/tests/test_macro_engine.py
 !/tests/test_pydd.py
 !/tests/test_release.py
+!/tests/test_exit_reminder.py
+!/tests/test_flow_profiles.py
+!/tests/test_switch_style.py
 !/tools/
 /tools/*
 !/tools/package_release.py
@@ -64,6 +70,7 @@
 !/docs/SOURCE_PROVENANCE-v2.01.1.json
 !/docs/SOURCE_PROVENANCE-v2.02.1.json
 !/docs/SOURCE_PROVENANCE-v2.02.2.json
+!/docs/SOURCE_PROVENANCE-v2.02.5.json
 !/docs/DD-LICENSE.md
 !/docs/windows-tests.yml.example
 !/LICENSES/

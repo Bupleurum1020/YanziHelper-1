@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "description": "Source publication snapshot for v2.02.5. Hashes use file bytes stored in Git. See NOTICE.md and docs/PROVENANCE.md.",
+  "markers": [
+    "Yukki",
+    "ssyb"
+  ],
+  "generated_at_utc": "2026-12-01T14:00:16+00:00",
+  "files": [
+    {
+      "path": "YanziHelper.py",
+      "sha256": "424ea732eea27890728c3c73f1cc150b0bd775f515875043f9dc9bc5ba8cccb5"
+    },
+    {
+      "path": "YanziHelper.release.spec",
+      "sha256": "abc5cb65c1fc630cd53c3fd4f19c4a91c87d988a32e60a9bac6e04b106386caf"
+    },
+    {
+      "path": "app_config.py",
+      "sha256": "4f90497a7bc1a2553a67b3f4faf7ffd5bf7178efa0a6d5c3589b278d47bf6424"
+    },
+    {
+      "path": "app_selftest.py",
+      "sha256": "eb23c88fa52cb94b382f87150f9309f4eb3327e03dc5c26a15517125c5a3a2ef"
+    },
+    {
+      "path": "assets/app-icon.ico",
+      "sha256": "f75cf5048a85b63070163a0929e305229126352a7330f933653b29df43e92642"
+    },
+    {
+      "path": "build_release.ps1",
+      "sha256": "455d5722406ac05898b898df6baad14cab7f8d34d5a903716e5c6b39eb7f67ba"
+    },
+    {
+      "path": "config.example.ini",
+      "sha256": "ab127777662a55a1519811d5f24ae68fd59ecdee5a1b6f9e42d1cdcdcb6399d3"
+    },
+    {
+      "path": "dd_device.py",
+      "sha256": "57780204532192ad62b709d6542757bcadc87e5788bd3b6c1be1a2d0e3737d82"
+    },
+    {
+      "path": "dd_install.py",
+      "sha256": "b5fa832c4b2ce64842576b0449eb290932be5cf419902f469dc3d646778c85f0"
+    },
+    {
+      "path": "dd_lifecycle.py",
+      "sha256": "39a0c7b2a5867cabc3d427d8afc4f812de1b329c2d303a8c88739367df48bc01"
+    },
+    {
+      "path": "dd_lifecycle_check.py",
+      "sha256": "8aa93d74bb94b6b200fd0793dde1c080b3b2128d75fd3538dfe2e40e7ce6e1b9"
+    },
+    {
+      "path": "desktop_art.py",
+      "sha256": "cb3db28f48d0a41be18a735fa6fff446674491e5da2e310aed8fc9414d078b5a"
+    },
+    {
+      "path": "desktop_ui.py",
+      "sha256": "f503930e77aa1409d83c4c9ae56392c209019af274f2a4991ea7b19abb0231c4"
+    },
+    {
+      "path": "exit_reminder.py",
+      "sha256": "b1cdb9f9caca837ff00fd70c32b8613c22cf14860fa401bb75116ad97cf6f1e7"
+    },
+    {
+      "path": "foreground_guard.py",
+      "sha256": "5b13cf82d59e8708f8378cfd3a9e3a617c195e4bd4d5590c3900652f6d66a2ed"
+    },
+    {
+      "path": "key_capture.py",
+      "sha256": "70768b7f3f11f2714a4a9a9713e95720f8dc8fd1da1b28cf114ee4a1487a855a"
+    },
+    {
+      "path": "keyboard_hook.py",
+      "sha256": "9bb1f89c7db194302e7b339df9614a037172880259811e0241e427721f076e03"
+    },
+    {
+      "path": "macro_engine.py",
+      "sha256": "afaf338d198136647c0afd36b5f99602c671d5fc3cccf0326129777f94d1e191"
+    },
+    {
+      "path": "pydd.py",
+      "sha256": "da94d220d21430cda21b0e20cd162b1dbdc6a5e59673d5888a3c30bf33ae32bc"
+    },
+    {
+      "path": "switch_style.py",
+      "sha256": "0e31a48d072c0d644d8d9e2b55ded4daed073a5af791189b5854b5751c9a713f"
+    }
+  ]
+}

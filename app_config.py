@@ -16,6 +16,13 @@ _MOUSE_KEYS_BY_LABEL = {label.lower(): key for key, label in MOUSE_KEY_LABELS.it
 SKILLS = (("上元点鬟", "sy"), ("翔鸾舞柳", "xl"), ("回雪飘摇", "hx"),
           ("风袖低昂", "fx"), ("王母挥袂", "wm"), ("婆罗门", "bl"))
 TARGET_MODES = {"none": "助手不选人", "lowest": "选血低", "ally": "选盟友"}
+YUN_FLOW_IDS = ("whack", "hot", "manual")
+YUN_FLOW_LABELS = dict(zip(YUN_FLOW_IDS, ("打地鼠", "铺 HoT", "手动目标")))
+YUN_FLOW_PRESETS = {"whack": ("lowest", "lowest"), "hot": ("ally", "none"),
+                    "manual": ("none", "none")}
+YUN_FLOW_DEFAULTS = {f"yun_{flow}_enabled": str(int(flow == "manual")) for flow in YUN_FLOW_IDS}
+YUN_FLOW_DEFAULTS.update({f"yun_{flow}_{slot}": mode for flow in YUN_FLOW_IDS[:2]
+                          for slot, mode in zip(("before", "after"), YUN_FLOW_PRESETS[flow])})
 DEFAULTS = {
     "wanqing": "0",
     "overlay_opacity": "100", "overlay_position": "", "overlay_toggle": "",
@@ -29,7 +36,7 @@ DEFAULTS = {
 }
 KEY_FIELDS = ("toggle", "overlay_toggle", *(f"{prefix}{n}" for _, prefix in SKILLS for n in (1, 2)),
               "sy_low", "xl_low", "target_low_key", "target_ally_key")
-TRIGGER_LABELS = {"overlay_toggle": "切换助手选人", "toggle": "总开关", "sy1": "上元普通键", "xl1": "翔舞普通键",
+TRIGGER_LABELS = {"overlay_toggle": "切换助手流程／选人", "toggle": "总开关", "sy1": "上元普通键", "xl1": "翔舞普通键",
                   "sy_low": "上元最低血量键", "xl_low": "翔舞最低血量键",
                   "wm1": "王母普通键", "fx1": "风袖普通键", "bl1": "婆罗门普通键"}
 MOUSE_TRIGGER_FIELDS = frozenset((*TRIGGER_LABELS, "ft_toggle", "ft_begin", "ft_confirm", "ft_cw_begin"))
@@ -88,7 +95,7 @@ def read_config_file(path: Path) -> dict[str, str]:
     if not parser.has_section("SETTINGS"):
         return {}
     settings = parser["SETTINGS"]
-    data = {k: v for k, v in settings.items() if k in DEFAULTS}
+    data = {k: v for k, v in settings.items() if k in DEFAULTS or k in YUN_FLOW_DEFAULTS}
     # Migrate the old ordinary lowest-health mode to explicit target slots.
     if (settings.get("low_timing") == "before_hx" and data.get("target_mode") == "lowest"
             and not (data.get("target_before") or data.get("target_after"))):
@@ -105,6 +112,38 @@ def write_config_file(path: Path, data: dict[str, str], *, preserve: bool = Fals
         parser.add_section("SETTINGS")
     parser.remove_option("SETTINGS", "low_timing")
     parser["SETTINGS"].update({k: data.get(k, default) for k, default in DEFAULTS.items()})
+    parser["SETTINGS"].update(yun_flow_settings(data))
+    _write_ini(path, parser)
+
+
+def exit_reminder_disabled(path: Path) -> bool:
+    try:
+        preferences = _read_preferences(path)
+        return preferences.get("PREFERENCES", "skip_dd_exit_reminder", fallback="0") == "1"
+    except (OSError, configparser.Error, UnicodeError):
+        return False
+
+
+def disable_exit_reminder(path: Path) -> None:
+    preferences = _read_preferences(path)
+    if not preferences.has_section("PREFERENCES"):
+        preferences.add_section("PREFERENCES")
+    preferences.set("PREFERENCES", "skip_dd_exit_reminder", "1")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_ini(path, preferences)
+
+
+def _read_preferences(path: Path) -> configparser.ConfigParser:
+    preferences = configparser.ConfigParser(interpolation=None)
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            preferences.read_file(stream)
+    except FileNotFoundError:
+        pass
+    return preferences
+
+
+def _write_ini(path: Path, parser: configparser.ConfigParser) -> None:
     # Replace only after the complete file has been written successfully.
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8") as stream:
@@ -115,17 +154,52 @@ def write_config_file(path: Path, data: dict[str, str], *, preserve: bool = Fals
 def target_slots(cfg, dedicated=False):
     if dedicated:
         return "lowest", "none"
-    if cfg["target_before"] or cfg["target_after"]:
-        return cfg["target_before"], cfg["target_after"]
+    if cfg.get("target_before") or cfg.get("target_after"):
+        return cfg.get("target_before", ""), cfg.get("target_after", "")
     # Profiles saved before independent slots used a mode, timing and checkbox.
-    mode = cfg["target_mode"]
+    mode = cfg.get("target_mode", DEFAULTS["target_mode"])
     if mode == "lowest":
         return "lowest", "none"
-    return mode, "lowest" if mode == "ally" and cfg["ally_hx_low"] == "1" else "none"
+    return mode, "lowest" if mode == "ally" and cfg.get("ally_hx_low") == "1" else "none"
+
+
+def yun_flow_settings(cfg):
+    """Read explicit profiles or keep the old automatic/manual pair on upgrade."""
+    if any(field in cfg for field in YUN_FLOW_DEFAULTS):
+        return {field: cfg.get(field, default) for field, default in YUN_FLOW_DEFAULTS.items()}
+    before, after = target_slots(cfg)
+    automatic = "hot" if "ally" in (before, after) else "whack"
+    return {**YUN_FLOW_DEFAULTS, f"yun_{automatic}_enabled": "1",
+            f"yun_{automatic}_before": before, f"yun_{automatic}_after": after}
+
+
+def enabled_yun_flows(cfg):
+    settings = yun_flow_settings(cfg)
+    return tuple(flow for flow in YUN_FLOW_IDS if settings[f"yun_{flow}_enabled"] == "1")
+
+
+def next_yun_flow(enabled, current):
+    start = YUN_FLOW_IDS.index(current) + 1 if current in YUN_FLOW_IDS else 0
+    return next((flow for flow in YUN_FLOW_IDS[start:] + YUN_FLOW_IDS[:start] if flow in enabled), None)
+
+
+def yun_target_slots(cfg, flow_id, dedicated=False):
+    if flow_id == "manual":
+        return YUN_FLOW_PRESETS[flow_id]
+    if dedicated:
+        return "lowest", "none"
+    settings = yun_flow_settings(cfg)
+    return tuple(settings[f"yun_{flow_id}_{position}"] for position in ("before", "after"))
+
+
+def yun_target_keys(cfg, flow_id, trigger):
+    selectors = {"lowest": cfg["target_low_key"], "ally": cfg["target_ally_key"], "none": ""}
+    dedicated = bool(trigger and trigger in (cfg.get("sy_low"), cfg.get("xl_low")))
+    return tuple(selectors[slot] for slot in yun_target_slots(cfg, flow_id, dedicated))
 
 
 def validate_config(data: dict[str, str]) -> dict[str, str]:
-    cfg = {**DEFAULTS, **data}
+    cfg = {**DEFAULTS, **data, **yun_flow_settings(data)}
     if cfg["school"] not in {"yunchang", "feitian"}:
         raise ValueError("请选择有效的流派。")
     used_feitian = {}
@@ -144,7 +218,7 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
             if key in used_feitian:
                 raise ValueError(f"飞天承华：{label}与{used_feitian[key]}不能使用同一个按键。")
             used_feitian[key] = label
-    optional = (("ft_plant", "迷仙引梦"), *CW_FIELDS, ("overlay_toggle", "切换助手选人"))
+    optional = (("ft_plant", "迷仙引梦"), *CW_FIELDS, ("overlay_toggle", TRIGGER_LABELS["overlay_toggle"]))
     cfg["ft_macro_key"] = normalize_key(cfg["ft_macro_key"])
     if cfg["ft_macro_key"] not in KEY_OPTIONS:
         raise ValueError("请选择有效的游戏内爆发宏快捷键。")
@@ -230,14 +304,22 @@ def validate_config(data: dict[str, str]) -> dict[str, str]:
             if not cfg[f"{prefix}2"] or not cfg["hx2"]:
                 raise ValueError(f"设置{label}触发键后，请同时设置该技能和回雪的游戏第二快捷键。")
     uses_ordinary_trigger = any(cfg[f"{prefix}1"] for _, prefix in SKILLS if prefix != "hx")
-    slots = target_slots(cfg)
-    if any(slot not in TARGET_MODES for slot in slots):
-        raise ValueError("请分别设置 GCD 前和回雪前的选人模式。")
-    low_needed = cfg["sy_low"] or cfg["xl_low"] or (uses_ordinary_trigger and "lowest" in slots)
-    if low_needed and not cfg["target_low_key"]:
-        raise ValueError("请填写游戏中“选择最低血量”的快捷键。")
-    if uses_ordinary_trigger and "ally" in slots and not cfg["target_ally_key"]:
-        raise ValueError("请填写游戏中“选择盟友”的快捷键。")
+    if any(cfg[f"yun_{flow}_enabled"] not in {"0", "1"} for flow in YUN_FLOW_IDS):
+        raise ValueError("云裳流程的启用设置无效。")
+    enabled = enabled_yun_flows(cfg)
+    if not enabled:
+        raise ValueError("请至少启用一个云裳流程。")
+    for flow in YUN_FLOW_IDS[:2]:
+        if any(slot not in TARGET_MODES for slot in yun_target_slots(cfg, flow)):
+            raise ValueError(f"请分别设置{YUN_FLOW_LABELS[flow]}的技能前和回雪前选人模式。")
+    if cfg["school"] == "yunchang":
+        modes = {mode for flow in enabled for mode in yun_target_slots(cfg, flow)} if uses_ordinary_trigger else set()
+        automatic_enabled = any(flow != "manual" for flow in enabled)
+        low_needed = "lowest" in modes or (automatic_enabled and (cfg["sy_low"] or cfg["xl_low"]))
+        if low_needed and not cfg["target_low_key"]:
+            raise ValueError("请填写游戏中“选择最低血量”的快捷键。")
+        if "ally" in modes and not cfg["target_ally_key"]:
+            raise ValueError("请填写游戏中“选择盟友”的快捷键。")
     return cfg
 
 
@@ -246,9 +328,13 @@ def hotkey_sets(cfg: dict[str, str]) -> tuple[set[str], set[str]]:
     return suppressed, set()
 
 
-def action_for(cfg: dict[str, str], trigger: str):
+def action_for(cfg: dict[str, str], trigger: str, *, flow_id: str | None = None):
     # Yukki / ssyb [CFG-02]: keep target selection and skill order in one plan.
     """Return immutable key/delay steps, repeat flag and repeat interval."""
+    if flow_id is None:
+        flow_id = next(iter(enabled_yun_flows(cfg)), None)
+        if flow_id is None:
+            return None
     delay = float(cfg["delay_ms"]) / 1000.0
     select_delay = float(cfg["target_delay_ms"]) / 1000.0
     for _, prefix in SKILLS:
@@ -256,14 +342,13 @@ def action_for(cfg: dict[str, str], trigger: str):
             continue
         ordinary, lowest = cfg[f"{prefix}1"], cfg.get(f"{prefix}_low")
         if trigger and trigger in {ordinary, lowest}:
-            before, after = target_slots(cfg, dedicated=trigger == lowest)
-            selectors = {"lowest": cfg["target_low_key"], "ally": cfg["target_ally_key"], "none": ""}
+            before_key, after_key = yun_target_keys(cfg, flow_id, trigger)
             steps = []
-            if selectors[before]:
-                steps.append((selectors[before], 0.0))
-            steps.append((cfg[f"{prefix}2"], select_delay if selectors[before] else 0.0))
-            if selectors[after]:
-                steps.append((selectors[after], delay))
-            steps.append((cfg["hx2"], select_delay if selectors[after] else delay))
+            if before_key:
+                steps.append((before_key, 0.0))
+            steps.append((cfg[f"{prefix}2"], select_delay if before_key else 0.0))
+            if after_key:
+                steps.append((after_key, delay))
+            steps.append((cfg["hx2"], select_delay if after_key else delay))
             return tuple(steps), prefix in ("sy", "xl"), float(cfg["loop_interval_s"])
     return None

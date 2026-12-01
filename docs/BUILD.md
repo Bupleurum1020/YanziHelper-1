@@ -22,11 +22,11 @@ $pythonExe = '.\.venv\Scripts\python.exe'
 & $pythonExe YanziHelper.py
 ```
 
-`assets/` 包含随源码提供的界面素材。`24983.png` 窗口图标及 `start.wav`、`stop.wav` 在运行源码时为可选文件。配置保存在同目录的 `config.ini`，可复制 [config.example.ini](../config.example.ini) 作为起点。DD 组件的来源和授权范围见 [DD 许可核查](DD-LICENSE.md)。
+`assets/` 包含随源码提供的界面素材和程序图标 `app-icon.ico`。`start.wav`、`stop.wav` 在运行源码时为可选文件。配置保存在同目录的 `config.ini`，可复制 [config.example.ini](../config.example.ini) 作为起点。DD 组件的来源和授权范围见 [DD 许可核查](DD-LICENSE.md)。
 
 ## 构建标准包
 
-在仓库根目录准备匹配的 `ddhid.63340.dll`，以及有权使用的 `start.wav` 和 `stop.wav`。两个音效必须是非空 PCM WAV。`24983.png` 窗口图标仍为可选文件。
+在仓库根目录准备匹配的 `ddhid.63340.dll`，以及有权使用的 `start.wav` 和 `stop.wav`。两个音效必须是非空 PCM WAV。构建会把 `assets/app-icon.ico` 嵌入 EXE，并将同一图标打包供程序窗口使用。
 
 ```powershell
 & $pythonExe -m pip install -r requirements-dev.txt
