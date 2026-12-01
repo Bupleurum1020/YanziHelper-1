@@ -65,19 +65,20 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertTrue(predicate())
 
     @contextmanager
-    def managed_dd_session(self, *, install=False, bind_error=None, bind_release=None, missing_device=False):
+    def managed_dd_session(self, *, install=False, bind_error=None, bind_release=None, missing_device=False,
+                           pending_disable=False):
         operations, guardians, errors = [], [], []
         trace = []
         entered = threading.Event()
         release = threading.Event()
-        running = False
+        running = pending_disable
 
         def snapshot():
             if missing_device:
                 return {"service_state": 1, "devices": []}
             return {"service_state": 4 if running else 1,
                     "devices": [{"instance": "DD-test", "started": running, "problem": 0 if running else 22,
-                                 "configured_disabled": not running}]}
+                                 "configured_disabled": pending_disable or not running}]}
 
         def enable(instance):
             nonlocal running
@@ -706,6 +707,37 @@ class AppIntegrationTests(unittest.TestCase):
         session.close.assert_called_once_with()
         self.driver.close.assert_called_once_with()
 
+    def test_relaunch_binds_running_dd_and_keeps_the_pending_disable_on_exit(self):
+        with self.managed_dd_session(pending_disable=True) as device:
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.ui.macro_enabled)
+            self.assertEqual(device.operations, ["bind"])
+            ready = lifecycle.read_state(device.report)
+            self.assertEqual(ready["phase"], "ready")
+            self.assertTrue(ready["reused_running_device"])
+            self.assertTrue(ready["snapshot"]["devices"][0]["configured_disabled"])
+            self.error.assert_not_called()
+            self.ui.on_close()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertEqual(device.operations, ["bind", "dll-close"])
+            stopped = lifecycle.read_state(device.report)
+            self.assertEqual(stopped["phase"], "restart_required")
+            self.assertEqual(stopped["snapshot"], ready["snapshot"])
+            self.assertIn("再次使用", self.error.call_args.args[1])
+
+    def test_relaunch_rejects_failed_dd_handshake_without_enabling_input(self):
+        error = app.DDInitializationError("DD_btn(0) 返回 0")
+        with self.managed_dd_session(pending_disable=True, bind_error=error) as device:
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.error.called)
+            self.assertIn("DD_btn(0)", self.error.call_args.args[1])
+            self.assertFalse(self.ui.macro_enabled)
+            self.assertIsNone(self.ui.engine)
+            self.assertEqual(device.operations, ["bind"])
+            self.driver.key_press.assert_not_called()
+            self.ui.on_close()
+            self.wait_for_ui(lambda: self.ui.closed)
+
     def test_managed_device_stays_owned_across_preparing_focus_loss_toggles_and_pages(self):
         foreground = [(101, 2)]
         self.ui.foreground_guard = app.ForegroundGuard(lambda: foreground[0], own_pid=1)
@@ -910,6 +942,8 @@ class AppIntegrationTests(unittest.TestCase):
                     "devices": [{"instance": r"ROOT\HIDCLASS\0000", "started": True,
                                  "configured_disabled": True, "problem": 0}]}
         cases = (
+            (app.EnableRestartRequired("Windows 要求重启（PnPUtil=3010）", snapshot=observed),
+             "DD 启用需要重启", "DD 启用需要重启", ("PnPUtil=3010", "ddhid63340", "「重新启动」")),
             (app.RestartRequired("pending disable", snapshot=observed), "DD 停用待完成", "DD 停用待完成",
              ("ddhid63340 服务正在运行（状态 4）", r"ROOT\HIDCLASS\0000 已启动，已标记为禁用",
               "设备问题代码 0", "请保存工作", "「重新启动」", "再次启用妍姿助手", "dd-driver-status.json 的本次记录")),

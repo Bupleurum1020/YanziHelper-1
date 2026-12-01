@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import dd_lifecycle as lifecycle
 from dd_install import InstallationRestartRequired
-from dd_device import DDDeviceController, DeviceError, RestartRequired
+from dd_device import DDDeviceController, DeviceError, EnableRestartRequired, RestartRequired
 
 
 class GuardianTests(unittest.TestCase):
@@ -18,6 +18,7 @@ class GuardianTests(unittest.TestCase):
         self.handles.birth.return_value = 99
         self.handles.alive.side_effect = [True, True, True, False]
         self.controller = MagicMock()
+        self.controller.can_resume_running.return_value = False
         self.controller.start.return_value = {"service_state": 4}
         self.controller.stop.return_value = {"service_state": 1}
         self.controller.backend.snapshot.return_value = {"service_state": 4}
@@ -58,6 +59,15 @@ class GuardianTests(unittest.TestCase):
         self.assertEqual(state["phase"], "failed")
         self.assertTrue(state["cleanup_ok"])
 
+    def test_failure_rechecking_running_device_does_not_trigger_cleanup(self):
+        self.controller.can_resume_running.return_value = True
+        self.controller.start.side_effect = DeviceError("设备在两次检查之间发生了变化")
+        self.assertEqual(self.run_guardian(), 1)
+        self.controller.stop.assert_not_called()
+        state = lifecycle.read_state(self.report)
+        self.assertEqual(state["phase"], "failed")
+        self.assertIn("两次检查", state["error"])
+
     def test_stop_failure_reports_failure_without_retrying_native_disable(self):
         self.controller.stop.side_effect = DeviceError("needs reboot")
         self.assertEqual(self.run_guardian(), 1)
@@ -77,11 +87,11 @@ class GuardianTests(unittest.TestCase):
         self.controller.start.assert_not_called()
         self.controller.stop.assert_not_called()
 
-    def test_pending_disable_reports_single_preflight_snapshot_without_device_mutation(self):
+    def test_inactive_node_with_running_service_blocks_before_any_mutation(self):
         observed = {
             "service": "ddhid63340", "service_state": 4,
-            "devices": [{"instance": r"ROOT\HIDCLASS\0000", "started": True, "problem": 0,
-                         "configured_disabled": True, "devnode_status": 25165835, "config_flags": 1}],
+            "devices": [{"instance": r"ROOT\HIDCLASS\0000", "started": False, "problem": 22,
+                         "configured_disabled": True, "config_flags": 1}],
         }
         self.controller.backend.snapshot.side_effect = [observed]
         self.controller.preflight.side_effect = DDDeviceController(self.controller.backend).preflight
@@ -103,6 +113,22 @@ class GuardianTests(unittest.TestCase):
             session.poll_startup()
         self.assertEqual(raised.exception.snapshot, observed)
         self.assertEqual(lifecycle.read_state(self.report)["snapshot"], observed)
+
+    def test_enable_restart_survives_cleanup_result_and_reaches_gui(self):
+        self.controller.start.side_effect = EnableRestartRequired("启用 DD 需要重启（PnPUtil=3010）")
+        self.controller.stop.side_effect = RestartRequired("设备停用待完成")
+        self.assertEqual(self.run_guardian(), 1)
+        state = lifecycle.read_state(self.report)
+        self.assertEqual(state["phase"], "restart_required")
+        self.assertEqual(state["startup_phase"], "enable_restart_required")
+        self.assertFalse(state["cleanup_ok"])
+        session = lifecycle.DDDriverSession("entry.py", self.report)
+        session.folder = self.folder
+        session.process = MagicMock(returncode=1)
+        session.process.poll.return_value = 1
+        with self.assertRaisesRegex(EnableRestartRequired, "3010") as raised:
+            session.poll_startup()
+        self.assertIn("设备停用待完成", str(raised.exception))
 
     def test_install_requested_restart_has_own_terminal_state_and_no_pnp(self):
         (self.folder / "install").write_text("accepted-test-token", encoding="ascii")

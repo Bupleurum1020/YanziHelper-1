@@ -1,7 +1,11 @@
+import os
+from pathlib import Path
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
-from dd_device import DDDeviceController, DeviceError, RestartRequired, WindowsDDDevice, HARDWARE_ID, HID_CLASS
+from dd_device import (DDDeviceController, DeviceError, DN_HAS_PROBLEM, DN_NEED_RESTART, DN_STARTED,
+                       DN_QUERY_REMOVE_PENDING, DN_QUERY_REMOVE_ACTIVE, DN_WILL_BE_REMOVED,
+                       EnableRestartRequired, RestartRequired, WindowsDDDevice, HARDWARE_ID, HID_CLASS)
 
 
 def snapshot(state, started, problem=0, configured_disabled=False):
@@ -32,19 +36,128 @@ class DeviceControllerTests(unittest.TestCase):
             with self.assertRaises(DeviceError):
                 self.controller.start()
 
-    def test_start_rechecks_live_status_and_does_not_enable_running_or_pending_nodes(self):
+    def test_already_ready_and_normally_disabled_start_paths_do_not_recover_running_nodes(self):
         self.backend.snapshot.return_value = snapshot(4, True)
         self.assertEqual(self.controller.start(), snapshot(4, True))
-        self.backend.enable.assert_not_called()
-
-        self.backend.snapshot.return_value = snapshot(4, True, configured_disabled=True)
-        with self.assertRaises(RestartRequired):
-            self.controller.start()
         self.backend.enable.assert_not_called()
 
         self.backend.snapshot.side_effect = [snapshot(1, False, 22, True), snapshot(4, True)]
         self.assertEqual(self.controller.start(), snapshot(4, True))
         self.backend.enable.assert_called_once_with("DD-test")
+
+    def test_fully_disabled_node_uses_normal_start_alongside_a_running_node(self):
+        partial = snapshot(4, False, 22, True)
+        other = dict(instance="DD-ready", started=True, problem=0, configured_disabled=False)
+        partial["devices"].append(other)
+        ready = snapshot(4, True)
+        ready["devices"].append(other)
+        self.backend.snapshot.side_effect = [partial, ready]
+        self.assertEqual(self.controller.start(), ready)
+        self.backend.enable.assert_called_once_with("DD-test")
+
+    def test_second_launch_reuses_original_running_instance_with_persistent_disable_mark(self):
+        pending = snapshot(4, True, configured_disabled=True)
+        pending["service"] = "ddhid63340"
+        first = pending["devices"][0]
+        first.update(instance=r"ROOT\HIDCLASS\0000", devnode_status=25165835, config_flags=1)
+        self.backend.snapshot.return_value = pending
+        self.assertEqual(self.controller.start(), pending)
+        self.assertEqual(self.backend.mock_calls, [call.snapshot(), call.snapshot()])
+
+    def test_reordered_healthy_nodes_are_reused_only_with_their_original_disable_marks(self):
+        pending = snapshot(4, True, configured_disabled=True)
+        first = pending["devices"][0]
+        second = dict(first, instance="DD-ready", configured_disabled=False)
+        pending["devices"].append(second)
+        confirmed = {"service_state": 4, "devices": [second, dict(first, instance=first["instance"].upper())]}
+        self.backend.snapshot.side_effect = [pending, confirmed]
+        self.assertIs(self.controller.start(), confirmed)
+        self.assertEqual(self.backend.mock_calls, [call.snapshot(), call.snapshot()])
+        changed = {"service_state": 4, "devices": [dict(first, configured_disabled=False),
+                                                   dict(second, configured_disabled=True)]}
+        self.backend.reset_mock()
+        self.backend.snapshot.side_effect = [pending, changed]
+        with self.assertRaisesRegex(DeviceError, "复核时 DD 设备状态发生变化"):
+            self.controller.start()
+        self.assertEqual(self.backend.mock_calls, [call.snapshot(), call.snapshot()])
+
+    def test_preflight_blocks_unhealthy_mixed_and_transitional_disable_states(self):
+        for service, started, problem, flags, expected_error in (
+                (2, True, 0, DN_STARTED, RestartRequired), (3, True, 0, DN_STARTED, RestartRequired),
+                (4, False, 22, 0, RestartRequired), (4, True, 0, DN_STARTED | DN_HAS_PROBLEM, RestartRequired),
+                (4, True, 0, DN_STARTED | DN_QUERY_REMOVE_PENDING, RestartRequired),
+                (4, True, 0, DN_STARTED | DN_QUERY_REMOVE_ACTIVE, RestartRequired),
+                (4, True, 0, DN_STARTED | DN_WILL_BE_REMOVED, RestartRequired),
+                (4, True, 0, DN_STARTED | DN_NEED_RESTART, EnableRestartRequired),
+                (4, True, 14, DN_STARTED, EnableRestartRequired)):
+            with self.subTest(service=service, started=started, problem=problem, flags=flags):
+                pending = snapshot(service, True, configured_disabled=True)
+                pending["devices"].append(dict(instance="DD-another", started=started, problem=problem,
+                                                configured_disabled=False, devnode_status=flags))
+                self.backend.snapshot.return_value = pending
+                with self.assertRaises(expected_error) as raised:
+                    self.controller.preflight()
+                self.assertEqual(raised.exception.snapshot, pending)
+                self.backend.enable.assert_not_called()
+
+    def test_read_only_recheck_rejects_state_identity_and_disable_mark_changes(self):
+        pending = snapshot(4, True, configured_disabled=True)
+        replacement = snapshot(4, True, configured_disabled=True)
+        replacement["devices"][0]["instance"] = "DD-replacement"
+        faulty = snapshot(4, True, configured_disabled=True)
+        faulty["devices"][0]["devnode_status"] = DN_STARTED | DN_HAS_PROBLEM
+        being_removed = snapshot(4, True, configured_disabled=True)
+        being_removed["devices"][0]["devnode_status"] = DN_STARTED | DN_WILL_BE_REMOVED
+        for observed in (snapshot(4, True), snapshot(1, True, configured_disabled=True),
+                         snapshot(4, False, 22, True), snapshot(4, True, 10, True),
+                         faulty, being_removed, replacement, {"service_state": 4, "devices": []}):
+            with self.subTest(observed=observed):
+                self.backend.reset_mock()
+                self.backend.snapshot.side_effect = [pending, observed]
+                with self.assertRaisesRegex(DeviceError, "复核时 DD 设备状态发生变化"):
+                    self.controller.start()
+                self.assertEqual(self.backend.mock_calls, [call.snapshot(), call.snapshot()])
+
+    def test_read_only_recheck_errors_and_restart_problem_are_preserved(self):
+        need_restart = snapshot(4, True, configured_disabled=True)
+        need_restart["devices"][0]["devnode_status"] = DN_STARTED | DN_NEED_RESTART
+        for observed in (snapshot(4, True, 14), need_restart):
+            with self.subTest(observed=observed):
+                self.backend.reset_mock()
+                self.backend.snapshot.side_effect = [snapshot(4, True, configured_disabled=True), observed]
+                with self.assertRaises(EnableRestartRequired) as raised:
+                    self.controller.start()
+                self.assertEqual(raised.exception.snapshot, observed)
+                self.assertEqual(self.backend.mock_calls, [call.snapshot(), call.snapshot()])
+
+        self.backend.reset_mock()
+        self.backend.snapshot.side_effect = [snapshot(4, True, configured_disabled=True), DeviceError("身份不匹配")]
+        with self.assertRaisesRegex(DeviceError, "身份不匹配"):
+            self.controller.start()
+        self.assertEqual(self.backend.mock_calls, [call.snapshot(), call.snapshot()])
+
+    def test_normal_enable_fallback_checks_identity_and_reports_windows_restart_request(self):
+        native = WindowsDDDevice.__new__(WindowsDDDevice)
+        native.cm = MagicMock()
+        instance = r"ROOT\HIDCLASS\0000"
+        native.cm.CM_Enable_DevNode.return_value = 0
+        with patch.object(native, "validate") as validate, patch("dd_device.subprocess.run") as run, \
+                patch.object(native, "_node", return_value=123), \
+                patch.object(native, "device_status", return_value={"configured_disabled": True}):
+            validate.side_effect = DeviceError("身份不匹配")
+            with self.assertRaisesRegex(DeviceError, "身份不匹配"):
+                native.enable(instance)
+            run.assert_not_called()
+            validate.side_effect = None
+            run.return_value.returncode = 3010
+            with self.assertRaisesRegex(EnableRestartRequired, "3010"):
+                native.enable(instance)
+            self.assertEqual(validate.call_args_list, [call(instance), call(instance)])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0],
+                             [str(Path(os.environ["SystemRoot"]) / "System32" / "pnputil.exe"),
+                              "/enable-device", instance])
+            self.assertEqual(native.cm.CM_Enable_DevNode.call_args_list, [call(123, 0), call(123, 0)])
 
     def test_stop_checks_kernel_driver_not_just_device_disable_return(self):
         self.backend.snapshot.return_value = snapshot(4, False, 22)
