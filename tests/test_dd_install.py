@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import dd_install
-from dd_device import DeviceError
+from dd_device import DeviceError, InstallationRestartRequired
 
 
 class DriverInstallTests(unittest.TestCase):
@@ -66,10 +66,22 @@ class DriverInstallTests(unittest.TestCase):
         self.install.assert_not_called()
         self.handles.release.assert_called_once_with(self.handles.acquire.return_value)
 
+    def test_guardian_can_cancel_after_verification_without_releasing_its_mutex(self):
+        before_install = Mock(return_value=False)
+        self.assertFalse(dd_install.ensure_dd_driver(
+            self.driver, self.confirm, locked_handles=self.handles, before_install=before_install))
+        self.confirm.assert_called_once_with()
+        before_install.assert_called_once_with()
+        self.install.assert_not_called()
+        self.handles.acquire.assert_not_called()
+        self.handles.release.assert_not_called()
+
     def test_installer_reboot_or_missing_device_blocks_startup(self):
-        for result, error in ((3010, "重启"), (1641, "重启"), (1, "退出码：1")):
+        for result, issue, error in ((3010, InstallationRestartRequired, "重启"),
+                                     (1641, InstallationRestartRequired, "重启"),
+                                     (1, DeviceError, "退出码：1")):
             with self.subTest(result=result):
                 self.install.return_value = result
-                with self.assertRaisesRegex(DeviceError, error):
+                with self.assertRaisesRegex(issue, error):
                     dd_install.ensure_dd_driver(self.driver, self.confirm)
         self.assertEqual(self.handles.release.call_count, 3)

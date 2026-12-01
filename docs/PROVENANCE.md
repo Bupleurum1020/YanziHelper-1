@@ -20,20 +20,18 @@
 | 首次源码发布 | [SOURCE_PROVENANCE.json](../SOURCE_PROVENANCE.json) | 首次提交 `86d6e1271d97d7fc6539da097cfd711d915da9b1` 中的源码 |
 | 2026-11-15 更新 | [SOURCE_PROVENANCE-2026-11-15.json](SOURCE_PROVENANCE-2026-11-15.json) | 提交 `9feb5589e1a6fdaeda505e6e628c0f7f3fb0f39f` 中的源码 |
 | 2026-11-24 更新 | [SOURCE_PROVENANCE-2026-11-24.json](SOURCE_PROVENANCE-2026-11-24.json) | 提交 `9e3fc4f0b681ef143b23209010175b6d095a7825` 中的源码 |
-| v2.01.1 | [SOURCE_PROVENANCE-v2.01.1.json](SOURCE_PROVENANCE-v2.01.1.json) | 本版检出后的源码 |
+| v2.01.1 | [SOURCE_PROVENANCE-v2.01.1.json](SOURCE_PROVENANCE-v2.01.1.json) | 提交 `bfea4b6a2234ff90325a06e94bffdd7cdb672acf` 中的源码 |
+| v2.02.1 | [SOURCE_PROVENANCE-v2.02.1.json](SOURCE_PROVENANCE-v2.02.1.json) | 本版 Git 索引中的源码 |
 
-在仓库根目录用 PowerShell 运行以下示例（需要 Python 3 和 Git）。示例从 Git 历史核验前三版，从工作目录核验本版。
+在仓库根目录用 PowerShell 运行以下示例（需要 Python 3 和 Git）。示例从 Git 历史核验先前四份快照，从当前 Git 索引核验 v2.02.1。
 
 ```powershell
 @'
 import hashlib, json, subprocess
-from pathlib import Path
 
 def verify(snapshot, revision=None):
     def read(path):
-        if revision is None:
-            return Path(path).read_bytes()
-        return subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{path}"])
+        return subprocess.check_output(["git", "cat-file", "blob", f"{revision or ''}:{path}"])
 
     files = json.loads(read(snapshot))["files"]
     for file in files:
@@ -46,11 +44,12 @@ def verify(snapshot, revision=None):
 verify("SOURCE_PROVENANCE.json", "86d6e1271d97d7fc6539da097cfd711d915da9b1")
 verify("docs/SOURCE_PROVENANCE-2026-11-15.json", "9feb5589e1a6fdaeda505e6e628c0f7f3fb0f39f")
 verify("docs/SOURCE_PROVENANCE-2026-11-24.json", "9e3fc4f0b681ef143b23209010175b6d095a7825")
-verify("docs/SOURCE_PROVENANCE-v2.01.1.json")
+verify("docs/SOURCE_PROVENANCE-v2.01.1.json", "bfea4b6a2234ff90325a06e94bffdd7cdb672acf")
+verify("docs/SOURCE_PROVENANCE-v2.02.1.json")
 '@ | python -
 if ($LASTEXITCODE -ne 0) { throw '来源快照核验失败。' }
 ```
 
-后续可给最后一个 `verify()` 传入 `v2.01.1` 标签，核验该标签指向的快照和源码。新版本另存一份快照。
+以后核验已发布的 v2.02.1 时，可给最后一次 `verify()` 传入对应提交或标签。新版本另存一份快照。
 
 快照时间是生成指纹的时间，不是原始创作时间。公开仓库首次接收提交的时间、提交内容及独立保存的历史记录可帮助核对某版本何时已公开存在；本地 Git 作者时间、注释和自行生成的哈希均不能单独证明最早创作权属。

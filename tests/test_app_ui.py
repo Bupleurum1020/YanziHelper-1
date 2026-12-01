@@ -1,16 +1,25 @@
 import configparser
+import ctypes
 import queue
 import gc
+import json
+import sys
+import threading
 import tkinter as tk
 import time
+import traceback
 import unittest
+from contextlib import contextmanager
 from itertools import combinations, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import YanziHelper as app
-from app_config import DEFAULTS, TARGET_MODES
+import dd_lifecycle as lifecycle
+from app_config import DEFAULTS, MOUSE_TRIGGER_FIELDS, TARGET_MODES, key_label
+from dd_device import DDDeviceController
 from dd_lifecycle import DDDriverSession
 
 
@@ -48,6 +57,133 @@ class AppIntegrationTests(unittest.TestCase):
         self.root.after_cancel(self.ui.poll_id)
         self.ui.poll_events()
 
+    def wait_for_ui(self, predicate):
+        deadline = time.monotonic() + 2
+        while not predicate() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.005)
+        self.assertTrue(predicate())
+
+    @contextmanager
+    def managed_dd_session(self, *, install=False, bind_error=None, bind_release=None, missing_device=False):
+        operations, guardians, errors = [], [], []
+        trace = []
+        entered = threading.Event()
+        release = threading.Event()
+        running = False
+
+        def snapshot():
+            if missing_device:
+                return {"service_state": 1, "devices": []}
+            return {"service_state": 4 if running else 1,
+                    "devices": [{"instance": "DD-test", "started": running, "problem": 0 if running else 22,
+                                 "configured_disabled": not running}]}
+
+        def enable(instance):
+            nonlocal running
+            operations.append("enable")
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("test did not release fake device startup")
+            running = True
+
+        def disable(instance):
+            nonlocal running
+            operations.append("disable")
+            running = False
+
+        def installer(directory, confirm, *, locked_handles, before_install):
+            if not install:
+                return True
+            if not confirm() or not before_install():
+                return False
+            enable("DD-test")  # The fake vendor installer publishes a running device.
+            return True
+
+        backend = SimpleNamespace(snapshot=snapshot, enable=enable, disable=disable)
+        controller = DDDeviceController(backend, timeout=0)
+        handles = MagicMock()
+        handles.birth.return_value = 99
+        handles.alive.return_value = True
+
+        write_state, read_state = lifecycle.write_state, lifecycle.read_state
+        request_stop = DDDriverSession.request_stop
+
+        def record_write(path, **state):
+            try:
+                write_state(path, **state)
+            except OSError as exc:
+                trace.append(("write failed", path.name, state.get("phase"), repr(exc), getattr(exc, "winerror", None)))
+                raise
+            trace.append(("write", path.name, state))
+
+        def record_read(path):
+            try:
+                return read_state(path)
+            except lifecycle.DeviceError as exc:
+                cause = exc.__cause__
+                trace.append(("read failed", path.name, str(exc), repr(cause), getattr(cause, "winerror", None)))
+                raise
+
+        def record_stop(session):
+            trace.append(("stop requested", [frame.name for frame in traceback.extract_stack(limit=5)[:-1]]))
+            return request_stop(session)
+
+        def launch(command, *, env, **kwargs):
+            pid, birth, folder, report, driver = command[command.index("--dd-guardian") + 1:]
+            folder = Path(folder)
+            process = SimpleNamespace(returncode=None)
+            process.poll = lambda: process.returncode
+
+            def run():
+                try:
+                    with patch.dict(lifecycle.os.environ, {lifecycle.INSTALL_APPROVAL_ENV: env[lifecycle.INSTALL_APPROVAL_ENV]}):
+                        process.returncode = lifecycle.run_guardian(int(pid), int(birth), folder, Path(report), Path(driver))
+                except Exception as exc:
+                    errors.append(exc)
+                    process.returncode = 1
+
+            thread = threading.Thread(target=run, daemon=True)
+            guardians.append((folder, thread))
+            thread.start()
+            return process
+
+        def bind(path):
+            operations.append("bind")
+            if bind_release is not None and not bind_release.wait(2):
+                raise AssertionError("test did not release fake DLL startup")
+            if bind_error is not None and operations.count("bind") == 1:
+                raise bind_error
+            return self.driver
+
+        self.ui.manage_dd = True
+        self.ui.dd = None
+        self.driver.close.side_effect = lambda: operations.append("dll-close")
+        with TemporaryDirectory() as directory, \
+                patch.object(app, "APP_DIR", Path(directory)), patch.object(app, "DD_DLL", Path(__file__)), \
+                patch.object(app, "PyDD", side_effect=bind), patch.object(lifecycle, "ProcessHandles", return_value=handles), \
+                patch.object(lifecycle, "DDDeviceController", return_value=controller), \
+                patch.object(lifecycle, "_parent_exists", return_value=True), \
+                patch.object(lifecycle.subprocess, "Popen", side_effect=launch), \
+                patch.object(lifecycle, "write_state", side_effect=record_write), \
+                patch.object(lifecycle, "read_state", side_effect=record_read), \
+                patch.object(DDDriverSession, "request_stop", record_stop), \
+                patch("dd_install.ensure_dd_driver", side_effect=installer):
+            report = Path(directory) / "dd-driver-status.json"
+            try:
+                yield SimpleNamespace(operations=operations, entered=entered, release=release,
+                                      guardians=guardians, report=report, trace=trace)
+            finally:
+                release.set()
+                if bind_release is not None:
+                    bind_release.set()
+                for folder, thread in guardians:
+                    if thread.is_alive() and folder.exists():
+                        (folder / "stop").touch()
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, [])
+
     def test_old_profile_has_no_added_behavior(self):
         self.assertEqual(DEFAULTS, self.ui.collect_config())
         self.assertEqual({"sy_low", "xl_low"}, {k for k in self.ui.key_combos if k.endswith("_low")})
@@ -55,12 +191,13 @@ class AppIntegrationTests(unittest.TestCase):
         self.driver.assert_not_called()
 
     def test_layout_on_both_pages_at_default_and_small_window_sizes(self):
-        self.assertEqual(self.root.title(), "妍姿助手")
+        self.assertEqual(self.root.title(), f"妍姿助手 {app.APP_VERSION}")
         self.root.attributes("-alpha", 0)
         self.root.deiconify()
         self.root.update()
         view = self.ui.view
-        common = {"overlay_opacity", "overlay_toggle", "advanced", "status", "yunchang", "feitian", "foreground_guard", "import", "export", "save"}
+        common = {"overlay_settings", "capture_help", "advanced", "status", "yunchang", "feitian", "foreground_guard",
+                  "import", "export", "save"}
         fields = set(DEFAULTS) - {"overlay_toggle", "advanced_open", "overlay_opacity", "overlay_position", "school", "foreground_guard", "target_mode", "ally_hx_low"}
         feitian_fields = {key for key in fields if key.startswith("ft_")}
         for size in ("default", "minimum"):
@@ -74,19 +211,28 @@ class AppIntegrationTests(unittest.TestCase):
                     view.widgets[school].invoke()
                     self.root.update()
                     dedicated = {"sy_low", "xl_low"}
-                    expected = common | {"advanced": dedicated, "feitian": feitian_fields,
+                    expected = common | {"advanced": dedicated | {"overlay_opacity", "overlay_opacity_value", "overlay_toggle",
+                                                                   "overlay_opacity_help", "overlay_toggle_help"},
+                                         "feitian": feitian_fields | {"burst_help", "ft_timing_help"},
                                          "yunchang": (fields - feitian_fields - dedicated) | {"keybinding_help", "target_low_key_help", "target_ally_key_help", "timing_help", "wanqing_help"}}[school]
                     canvas = view.canvas
                     shown = {key for key, item in view.windows.items()
                              if canvas.itemcget(item, "state") != "hidden"}
                     self.assertEqual(shown, expected)
-                    self.assertEqual(str(view.widgets[school].cget("style")), "Selected.TButton")
+                    self.assertTrue(str(view.widgets[school].cget("style")).endswith(".Selected.TButton"))
                     self.assertTrue(canvas.itemcget(view.background, "image"))
                     boxes = {key: canvas.bbox(view.windows[key]) for key in shown}
+                    x1, y1, x2, y2 = view.art.portrait_box
+                    nav_bottom = max(boxes[tab][3] for tab in ("yunchang", "feitian", "advanced"))
+                    self.assertGreaterEqual(y1 - nav_bottom, view.px(6))
+                    self.assertLessEqual(y2, canvas.winfo_height())
+                    self.assertTrue(0 < x1 < x2 < boxes["overlay_settings"][2] + view.px(15))
                     for key, box in boxes.items():
                         widget = view.widgets[key]
-                        if widget.winfo_class() in {"TCombobox", "TEntry"}:
+                        if widget.winfo_class() in {"TCombobox", "TEntry", "TButton"}:
                             self.assertGreaterEqual(box[3] - box[1], widget.winfo_reqheight(), key)
+                        if widget.winfo_class() == "TButton":
+                            self.assertGreaterEqual(box[2] - box[0], widget.winfo_reqwidth(), key)
                     for item in canvas.find_withtag("ink"):
                         if canvas.type(item) == "text":
                             boxes[(item, canvas.itemcget(item, "text"))] = canvas.bbox(item)
@@ -110,13 +256,51 @@ class AppIntegrationTests(unittest.TestCase):
                                     and widget.winfo_y() + widget.winfo_height() <= canvas.winfo_height()):
                                 if key not in reached and key in self.ui.key_combos:
                                     original = widget.get()
-                                    for value in ("SPACE", "NUM0"):
+                                    examples = ("SPACE", "NUM0", key_label("x2")) if key in MOUSE_TRIGGER_FIELDS else ("SPACE", "NUM0")
+                                    for value in examples:
                                         widget.set(value)
                                         widget.xview_moveto(0)
                                         self.assertEqual(widget.xview(), (0.0, 1.0), (key, value))
                                     widget.set(original)
                                 reached.add(key)
                     self.assertEqual(reached, expected)
+
+    def test_short_high_dpi_startup_keeps_footer_and_navigation_in_view(self):
+        root = tk.Tk()
+        root.withdraw()
+        # Tk rounds the requested scale to its display's millimeter grid.
+        # Use the rounded value when calculating the expected client width.
+        root.tk.call("tk", "scaling", 2.0)
+        from desktop_ui import DEFAULT_SIZE
+
+        expected_width = min(1740, round(float(root.tk.call("tk", "scaling")) * .75 * DEFAULT_SIZE[0]))
+        try:
+            with patch("desktop_ui.startup_work_area", return_value=((0, 0, 1774, 944), (22, 52))):
+                ui = app.YanziHelper(root, self.driver, start_listener=False)
+            try:
+                self.assertGreater(ui.view.display_scale, ui.view.scale)
+                expected_x = (1774 - 22 - expected_width) // 2
+                self.assertEqual(root.geometry(), f"{expected_width}x880+{expected_x}+6")
+                root.geometry("+30000+30000")
+                root.attributes("-alpha", 0)
+                root.deiconify()
+                root.update()
+                self.assertEqual((root.winfo_width(), root.winfo_height()), (expected_width, 880))
+                for page in ("yunchang", "feitian", "advanced"):
+                    ui.select_school(page)
+                    root.update()
+                    view = ui.view
+                    self.assertFalse(view.horizontal.winfo_ismapped())
+                    self.assertFalse(view.vertical.winfo_ismapped())
+                    for field in ("save", "overlay_settings"):
+                        widget = view.widgets[field]
+                        self.assertTrue(widget.winfo_ismapped(), (page, field))
+                        self.assertLessEqual(widget.winfo_y() + widget.winfo_height(), 880)
+            finally:
+                root.after_cancel(ui.poll_id)
+                ui.hook.close()
+        finally:
+            root.destroy()
 
     def test_hover_hints_show_image_or_exact_paths_and_disappear_on_leave(self):
         view = self.ui.view
@@ -144,21 +328,84 @@ class AppIntegrationTests(unittest.TestCase):
             ui.toggle_macro()
             self.assertIn("z", ui.hook._state.suppressed)
             before = ui.manual_target
-            initial_thumb = ui.overlay.mode_switch.coords(ui.overlay.mode_thumb)
+            overlay = ui.overlay
+            initial = overlay.surface.itemcget(overlay.mode_text, "text")
             ui.events.put(("press", "z"))
             self.drain()
-            self.assertNotEqual(ui.overlay.mode_switch.coords(ui.overlay.mode_thumb), initial_thumb)
+            self.assertNotEqual(overlay.surface.itemcget(overlay.mode_text, "text"), initial)
             self.assertNotEqual(ui.manual_target, before)
-            self.assertEqual(ui.overlay.hotkey_label.cget("text"), "切换键：Z")
-            for label in (ui.overlay.mode_switch, ui.overlay.hotkey_label):
-                label.event_generate("<ButtonPress-1>")
-                label.event_generate("<ButtonRelease-1>")
+            self.assertEqual(overlay.surface.itemcget(overlay.keycap_text, "text"), "Z")
+            self.assertTrue(overlay.heading.cget("text").startswith("飞天助手" if school == "feitian" else "妍姿助手"))
+            self.assertIn("常态刷血" if school == "feitian" else "等待触发", overlay.heading.cget("text"))
+            for item in (overlay.mode_text, overlay.keycap_text):
+                x, y = (int(coord) for coord in overlay.surface.coords(item))
+                overlay.surface.event_generate("<ButtonPress-1>", x=x, y=y)
+                overlay.surface.event_generate("<ButtonRelease-1>", x=x, y=y)
             self.root.update_idletasks()
             self.assertNotEqual(ui.manual_target, before)
             ui.events.put(("press", "z"))
             self.drain()
             self.assertEqual(ui.manual_target, before)
             ui.toggle_macro()
+            self.assertTrue(overlay.stopped)
+            self.assertIsNone(overlay.active_step)
+            self.assertIn("已停止", overlay.heading.cget("text"))
+
+    def test_overlay_settings_link_can_reveal_opacity_while_running(self):
+        ui = self.ui
+        ui.engine = MagicMock(ready=True, idle=True)
+        self.root.geometry("%dx%d" % self.root.minsize())
+        self.root.attributes("-alpha", 0)
+        self.root.deiconify()
+        self.root.update()
+        self.root.focus_force()
+        ui.toggle_macro()
+        view = ui.view
+        view.widgets["overlay_settings"].invoke()
+        self.root.update()
+        opacity = view.widgets["overlay_opacity"]
+        self.assertEqual((view.page, view.school), ("advanced", "yunchang"))
+        self.assertEqual(self.root.focus_get(), opacity)
+        self.assertTrue(view.widgets["overlay_toggle"].instate(["disabled"]))
+        opacity.event_generate("<Left>")
+        self.root.update()
+        self.assertEqual(ui.overlay.settings()["overlay_opacity"], "99")
+        self.assertEqual(view.opacity_text.get(), "99%")
+        self.assertAlmostEqual(float(ui.overlay.window.attributes("-alpha")), .99, delta=.01)
+        opacity.event_generate("<Tab>")
+        self.root.update()
+        self.assertEqual(self.root.focus_get(), view.widgets["overlay_toggle_help"])
+        self.assertIsNotNone(view.help_bubble)
+        view.widgets["yunchang"].invoke()
+        self.assertEqual(view.page, "yunchang")
+        self.assertTrue(view.widgets["feitian"].instate(["disabled"]))
+
+    @unittest.skipUnless(sys.platform == "win32", "checks the native Windows window region")
+    def test_overlay_native_shell_uses_rounded_region(self):
+        from ctypes import wintypes
+
+        overlay = self.ui.overlay
+        overlay.window.attributes("-alpha", 0)
+        overlay.show(("选盟友", "上元", "回雪"), False, "运行中", 1, hotkey="x1")
+        self.root.update()
+        self.assertEqual(overlay.surface.itemcget(overlay.keycap_text, "text"), key_label("x1"))
+        user32 = ctypes.WinDLL("user32")
+        gdi32 = ctypes.WinDLL("gdi32")
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetWindowRgn.argtypes = [wintypes.HWND, wintypes.HANDLE]
+        gdi32.CreateRectRgn.argtypes = [ctypes.c_int] * 4
+        gdi32.CreateRectRgn.restype = wintypes.HANDLE
+        gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+        gdi32.PtInRegion.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_int]
+        hwnd = user32.GetAncestor(overlay.window.winfo_id(), 2)
+        region = gdi32.CreateRectRgn(0, 0, 0, 0)
+        try:
+            self.assertEqual(user32.GetWindowRgn(hwnd, region), 3)
+            self.assertFalse(gdi32.PtInRegion(region, 0, 0))
+            self.assertTrue(gdi32.PtInRegion(region, overlay.window.winfo_width() // 2, 5))
+        finally:
+            gdi32.DeleteObject(region)
 
     def test_overlay_restores_only_reachable_titles_on_current_monitors(self):
         overlay = self.ui.overlay
@@ -423,6 +670,272 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertFalse(self.ui.macro_enabled)
         self.error.assert_called_once()
 
+    def test_managed_dd_starts_after_valid_enable_and_is_reused_when_toggled(self):
+        self.ui.manage_dd = True
+        self.ui.dd = None
+        session = MagicMock()
+        session.poll_startup.side_effect = [{}, {"phase": "ready"}]
+        with patch.object(app, "DD_DLL", Path(__file__)), \
+                patch.object(app, "DDDriverSession", return_value=session) as guardian, \
+                patch.object(app, "PyDD", return_value=self.driver) as dll:
+            self.ui.cb_sy_low.set(DEFAULTS["sy1"])
+            self.ui.toggle_macro()
+            guardian.assert_not_called()
+            self.ui.apply_config(DEFAULTS)
+            self.ui.save_current_config()
+            guardian.assert_not_called()
+            self.ui.toggle_macro()
+            session.begin.assert_called_once_with()
+            self.assertFalse(self.ui.macro_enabled)
+            self.drain()
+            dll.assert_not_called()
+            deadline = time.monotonic() + 1
+            while not self.ui.macro_enabled and time.monotonic() < deadline:
+                self.drain()
+                time.sleep(.002)
+            self.assertTrue(self.ui.macro_enabled)
+            dll.assert_called_once_with(Path(__file__))
+            self.ui.toggle_macro()
+            self.assertFalse(self.ui.macro_enabled)
+            session.close.assert_not_called()
+            self.ui.toggle_macro()
+            self.assertTrue(self.ui.macro_enabled)
+            session.begin.assert_called_once_with()
+            dll.assert_called_once()
+            self.ui.on_close()
+        session.close.assert_called_once_with()
+        self.driver.close.assert_called_once_with()
+
+    def test_managed_device_stays_owned_across_preparing_focus_loss_toggles_and_pages(self):
+        foreground = [(101, 2)]
+        self.ui.foreground_guard = app.ForegroundGuard(lambda: foreground[0], own_pid=1)
+        self.ui.apply_config({**DEFAULTS, "foreground_guard": "1"})
+        with self.managed_dd_session() as device:
+            self.ui.toggle_macro()
+            self.wait_for_ui(device.entered.is_set)
+            session = self.ui.device_session
+            self.ui.toggle_macro()
+            self.assertIsNone(self.ui.pending_enable_config)
+
+            foreground[0] = (102, 2)
+            self.ui.toggle_macro()
+            self.drain()
+            self.assertIsNotNone(self.ui.pending_enable_config)
+            self.assertIs(self.ui.device_session, session)
+            self.assertEqual(device.operations, ["enable"])
+
+            foreground[0] = (103, 2)
+            self.drain()
+            self.assertIsNone(self.ui.pending_enable_config)
+            self.assertFalse((session.folder / "stop").exists())
+            device.release.set()
+            self.wait_for_ui(lambda: not self.ui.device_starting)
+            self.assertFalse(self.ui.macro_enabled)
+            self.assertIsNone(self.ui.dd)
+            self.assertEqual(device.operations, ["enable"])
+
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.ui.macro_enabled)
+            for _ in range(2):
+                self.ui.toggle_macro()
+                self.ui.select_school("feitian")
+                self.assertEqual(self.ui.view.page, "feitian")
+                self.ui.select_school("yunchang")
+                self.ui.toggle_macro()
+                self.assertTrue(self.ui.macro_enabled)
+            foreground[0] = (104, 2)
+            self.drain()
+            self.assertFalse(self.ui.macro_enabled)
+            self.assertEqual(device.operations, ["enable", "bind"])
+            self.assertEqual(len(device.guardians), 1)
+            self.assertFalse((session.folder / "stop").exists())
+            self.driver.key_press.assert_not_called()
+
+            self.ui.on_close()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertEqual(device.operations, ["enable", "bind", "dll-close", "disable"])
+            self.assertEqual(lifecycle.read_state(device.report)["phase"], "stopped")
+
+    def test_exiting_during_device_startup_stops_once_without_binding_or_output(self):
+        with self.managed_dd_session() as device:
+            self.ui.toggle_macro()
+            self.wait_for_ui(device.entered.is_set)
+            session = self.ui.device_session
+            self.ui.on_close()
+            self.assertFalse(self.ui.closed)
+            self.assertTrue((session.folder / "stop").exists())
+            self.assertEqual(device.operations, ["enable"])
+            device.release.set()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertEqual(device.operations, ["enable", "disable"])
+            self.assertEqual(lifecycle.read_state(device.report)["phase"], "stopped")
+        self.driver.key_press.assert_not_called()
+
+    def test_pausing_approved_install_leaves_ready_device_until_exit(self):
+        read_text = lifecycle._read_state_text
+        sharing_conflicts = []
+
+        def read_during_publication(path):
+            raw = read_text(path)
+            if path.name == "state.json" and json.loads(raw).get("phase") == "ready" and not sharing_conflicts:
+                sharing_conflicts.append(path)
+                conflict = PermissionError("state.json replacement in progress")
+                conflict.winerror = 32
+                raise conflict
+            return raw
+
+        with self.managed_dd_session(install=True) as device, \
+                patch.object(app.messagebox, "askyesno", return_value=True) as confirm, \
+                patch.object(lifecycle, "_read_state_text", side_effect=read_during_publication):
+            self.ui.toggle_macro()
+            self.wait_for_ui(device.entered.is_set)
+            confirm.assert_called_once()
+            session = self.ui.device_session
+            self.ui.toggle_macro()
+            self.assertIsNone(self.ui.pending_enable_config)
+            self.assertFalse((session.folder / "stop").exists())
+            device.release.set()
+            self.wait_for_ui(lambda: not self.ui.device_starting)
+            self.assertIs(self.ui.device_session, session, device.trace)
+            self.assertEqual(device.operations, ["enable"], device.trace)
+            self.assertEqual(sharing_conflicts, [session.folder / "state.json"])
+            self.assertFalse(session.stop_requested)
+            self.assertFalse(self.ui.macro_enabled)
+
+            self.ui.on_close()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertEqual(device.operations, ["enable", "disable"])
+        self.driver.key_press.assert_not_called()
+
+    def test_retry_after_clean_dll_binding_failure_reuses_ready_guardian(self):
+        error = app.DDInitializationError("模拟 DD 认证失败")
+        with self.managed_dd_session(bind_error=error) as device:
+            device.release.set()
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.error.called)
+            self.assertIn("模拟 DD 认证失败", self.error.call_args.args[1])
+            self.assertFalse(self.ui.macro_enabled)
+            session = self.ui.device_session
+            self.assertIsNotNone(session)
+            self.assertFalse((session.folder / "stop").exists())
+            self.assertEqual(device.operations, ["enable", "bind"])
+
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.ui.macro_enabled)
+            self.assertIs(self.ui.device_session, session)
+            self.assertEqual(len(device.guardians), 1)
+            self.assertEqual(device.operations, ["enable", "bind", "bind"])
+            self.ui.on_close()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertEqual(device.operations, ["enable", "bind", "bind", "dll-close", "disable"])
+
+    def test_unreleased_dll_after_binding_failure_is_closed_before_device_stop(self):
+        error = app.DDInitializationError("模拟 DLL 清理失败", cleanup_driver=self.driver)
+        with self.managed_dd_session(bind_error=error) as device:
+            device.release.set()
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertIn("模拟 DLL 清理失败", self.error.call_args.args[1])
+            self.assertEqual(device.operations, ["enable", "bind", "dll-close", "disable"])
+        self.driver.key_press.assert_not_called()
+
+    def test_stop_already_queued_before_install_confirmation_suppresses_the_dialog(self):
+        with self.managed_dd_session(install=True) as device, patch.object(app.messagebox, "askyesno") as confirm:
+            self.ui.toggle_macro()
+            session = self.ui.device_session
+            deadline = time.monotonic() + 1
+            while lifecycle.read_state(session.folder / "state.json").get("phase") != "confirm_install":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
+            self.ui.events.put(("press", DEFAULTS["toggle"]))
+            self.drain()
+            self.wait_for_ui(lambda: self.ui.device_session is None)
+            confirm.assert_not_called()
+            self.assertFalse(session.install_requested)
+            self.assertEqual(device.operations, [])
+
+    def test_pausing_before_missing_device_result_does_not_show_stale_error(self):
+        with self.managed_dd_session(missing_device=True) as device:
+            self.ui.toggle_macro()
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.ui.device_session is None)
+            self.assertFalse(self.ui.macro_enabled)
+            self.assertEqual(device.operations, [])
+            self.assertEqual(lifecycle.read_state(device.report)["phase"], "failed")
+            self.error.assert_not_called()
+
+    def test_queued_stop_prevents_ready_dll_from_starting_feitian_output(self):
+        self.ui.select_school("feitian")
+        release = threading.Event()
+        with self.managed_dd_session(bind_release=release) as device:
+            device.release.set()
+            self.ui.toggle_macro()
+            self.wait_for_ui(lambda: self.ui.dd_binding is not None)
+            self.ui.events.put(("press", DEFAULTS["ft_toggle"]))
+            release.set()
+            self.wait_for_ui(lambda: self.ui.dd_binding is None)
+            self.assertFalse(self.ui.macro_enabled)
+            self.assertIsNone(self.ui.engine)
+            self.driver.key_press.assert_not_called()
+            self.assertEqual(device.operations, ["enable", "bind"])
+            self.ui.on_close()
+            self.wait_for_ui(lambda: self.ui.closed)
+            self.assertEqual(device.operations, ["enable", "bind", "dll-close", "disable"])
+
+    def test_declined_managed_driver_install_keeps_window_open_and_never_binds_dll(self):
+        self.ui.manage_dd = True
+        self.ui.dd = None
+        session = MagicMock(install_requested=False)
+        session.poll_startup.return_value = {"phase": "confirm_install"}
+        with patch.object(app, "DD_DLL", Path(__file__)), \
+                patch.object(app, "DDDriverSession", return_value=session), \
+                patch.object(app.messagebox, "askyesno", return_value=False) as confirm, \
+                patch.object(app, "PyDD") as dll:
+            self.ui.toggle_macro()
+            self.drain()
+            self.drain()
+        confirm.assert_called_once()
+        self.assertEqual(confirm.call_args.kwargs, {"default": "no", "parent": self.root})
+        session.approve_install.assert_not_called()
+        session.close.assert_called_once_with()
+        dll.assert_not_called()
+        self.assertFalse(self.ui.macro_enabled)
+        self.assertFalse(self.ui.closed)
+        self.assertIsNone(self.ui.device_session)
+
+    def test_managed_start_status_distinguishes_pending_stop_install_and_failure(self):
+        self.ui.manage_dd = True
+        self.ui.dd = None
+        observed = {"service": "ddhid63340", "service_state": 4,
+                    "devices": [{"instance": r"ROOT\HIDCLASS\0000", "started": True,
+                                 "configured_disabled": True, "problem": 0}]}
+        cases = (
+            (app.RestartRequired("pending disable", snapshot=observed), "DD 停用待完成", "DD 停用待完成",
+             ("ddhid63340 服务正在运行（状态 4）", r"ROOT\HIDCLASS\0000 已启动，已标记为禁用",
+              "设备问题代码 0", "请保存工作", "「重新启动」", "再次启用妍姿助手", "dd-driver-status.json 的本次记录")),
+            (app.InstallationRestartRequired("原厂安装需要重启"), "DD 安装需要重启", "DD 安装需要重启",
+             ("原厂安装需要重启",)),
+            (app.DDError("模拟初始化失败"), "启动失败", "无法启动", ("模拟初始化失败",)),
+        )
+        for error, status, title, contents in cases:
+            with self.subTest(status=status):
+                session = MagicMock(finished=True)
+                session.poll_startup.side_effect = error
+                self.error.reset_mock()
+                with patch.object(app, "DD_DLL", Path(__file__)), \
+                        patch.object(app, "DDDriverSession", return_value=session), \
+                        patch.object(app, "PyDD") as dll:
+                    self.ui.toggle_macro()
+                    self.drain()
+                    dll.assert_not_called()
+                self.assertFalse(self.ui.macro_enabled)
+                self.assertEqual(self.ui.status_label.cget("text"), f"● 错误：{status}")
+                self.error.assert_called_once()
+                actual_title, message = self.error.call_args.args
+                self.assertEqual(actual_title, title)
+                for content in contents:
+                    self.assertIn(content, message)
+
     def test_start_failure_dialog_discards_hotkeys_before_manual_retry(self):
         self.ui.dd = None
 
@@ -542,7 +1055,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.ui.device_session.close.side_effect = app.RestartRequired("driver still running")
         self.ui.on_close()
         self.error.assert_called_once_with(
-            "DD 停用需要重启", "如需游玩其他游戏，请先重启电脑，确保 DD 驱动完全停止。", parent=self.root
+            "DD 停用需要重启", "driver still running\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。", parent=self.root
         )
         self.assertTrue(self.ui.closed)
 
@@ -836,26 +1349,32 @@ class ConfigurationLoadFailureTests(unittest.TestCase):
 
 
 class MainShutdownTests(unittest.TestCase):
-    def test_declining_driver_install_exits_before_guardian_or_main_window(self):
-        root = MagicMock()
+    def test_opening_window_does_not_create_guardian_or_ask_to_install(self):
+        root, ui = MagicMock(), MagicMock()
+        ui.closed = True
         with patch.object(app.sys, "argv", ["YanziHelper.exe"]), \
                 patch.object(app, "ensure_administrator", return_value=True), \
+                patch.object(app, "ProcessHandles") as handles, \
                 patch.object(app.tk, "Tk", return_value=root), \
-                patch.object(app, "ensure_dd_driver", side_effect=lambda path, confirm: confirm()), \
                 patch.object(app.messagebox, "askyesno", return_value=False) as confirm, \
                 patch.object(app, "DDDriverSession") as guardian, \
-                patch.object(app, "YanziHelper") as factory:
+                patch.object(app, "YanziHelper", return_value=ui) as factory:
             app.main()
-        confirm.assert_called_once()
-        self.assertEqual(confirm.call_args.kwargs, {"default": "no", "parent": root})
+        confirm.assert_not_called()
         guardian.assert_not_called()
-        factory.assert_not_called()
-        root.destroy.assert_called_once_with()
+        factory.assert_called_once_with(root, manage_dd=True)
+        root.deiconify.assert_called_once_with()
+        root.mainloop.assert_called_once_with()
+        lock = handles.return_value.acquire
+        lock.assert_called_once_with(app.APP_MUTEX)
+        handles.return_value.release.assert_called_once_with(lock.return_value)
 
     def test_packaged_app_dispatches_guardian_and_checks_without_gui(self):
         for args, target, expected in (
                 (["--dd-guardian", "1", "2", "session", "report"], "YanziHelper.run_guardian",
                  (1, 2, Path("session"), Path("report"))),
+                (["--dd-guardian", "1", "2", "session", "report", "driver"], "YanziHelper.run_guardian",
+                 (1, 2, Path("session"), Path("report"), Path("driver"))),
                 (["--dd-lifecycle-check", "report"], "dd_lifecycle_check.run", (Path("report"),)),
                 (["--self-test", "report"], "app_selftest.run", (Path("report"),))):
             with self.subTest(args=args), patch.object(app.sys, "argv", ["YanziHelper.exe", *args]), \
@@ -871,17 +1390,21 @@ class MainShutdownTests(unittest.TestCase):
                 session.assert_not_called()
                 root.assert_not_called()
 
-    def test_main_starts_guardian_and_requests_stop_on_mainloop_exit(self):
+    def test_main_requests_stop_for_existing_session_on_early_mainloop_exit(self):
         for mainloop_error in (None, RuntimeError("original mainloop failure")):
             with self.subTest(mainloop_error=mainloop_error):
                 root, session, ui = MagicMock(), MagicMock(), MagicMock()
                 root.mainloop.side_effect = mainloop_error
                 session.request_stop.side_effect = app.StopRequestError("IPC unavailable")
                 ui.closed = False
+                ui.dd_binding = None
+                ui.device_session = session
+                ui.hook.close.return_value = True
                 ui.engine.close.return_value = True
                 with patch.object(app.sys, "argv", ["YanziHelper.py"]), \
                         patch.object(app, "ensure_administrator", return_value=True) as elevate, \
-                        patch.object(app, "DDDriverSession", return_value=session) as guardian, \
+                        patch.object(app, "ProcessHandles"), \
+                        patch.object(app, "DDDriverSession") as guardian, \
                         patch.object(app.tk, "Tk", return_value=root), \
                         patch.object(app, "YanziHelper", return_value=ui) as factory:
                     if mainloop_error is None:
@@ -890,26 +1413,24 @@ class MainShutdownTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "original mainloop failure"):
                             app.main()
                 elevate.assert_called_once_with()
-                guardian.assert_called_once_with(Path(app.__file__), app.APP_DIR / "dd-driver-status.json")
-                session.start.assert_called_once_with()
-                factory.assert_called_once_with(root, device_session=session)
+                guardian.assert_not_called()
+                factory.assert_called_once_with(root, manage_dd=True)
                 session.request_stop.assert_called_once_with()
                 ui.hook.close.assert_called_once()
                 ui.engine.close.assert_called_once()
                 ui.dd.close.assert_called_once()
 
     def test_existing_instance_prevents_a_second_hook_and_macro_worker(self):
-        root, session = MagicMock(), MagicMock()
-        session.start.side_effect = app.DDError("another instance is active")
         with patch.object(app.sys, "argv", ["YanziHelper.py"]), \
                 patch.object(app, "ensure_administrator", return_value=True), \
-                patch.object(app, "DDDriverSession", return_value=session), \
-                patch.object(app.tk, "Tk", return_value=root), \
+                patch.object(app, "ProcessHandles") as handles, \
+                patch.object(app.tk, "Tk") as root, \
                 patch.object(app.messagebox, "showerror") as error, \
                 patch.object(app, "YanziHelper") as factory:
+            handles.return_value.acquire.side_effect = app.DDError("another instance is active")
             app.main()
         factory.assert_not_called()
-        root.destroy.assert_called_once()
+        root.assert_not_called()
         error.assert_called_once()
 
 

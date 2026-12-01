@@ -198,9 +198,25 @@ class PyDDLifecycleTests(unittest.TestCase):
         self.dd.close()
         self.free.reset_mock()
         self.dll.DD_btn.return_value = 0
-        with self.assertRaises(pydd.DDInitializationError):
+        with self.assertRaises(pydd.DDInitializationError) as raised:
             pydd.PyDD(Path(__file__))
+        self.assertIsNone(raised.exception.cleanup_driver)
         self.free.assert_called_once_with(12345)
+
+    def test_failed_initialization_retains_library_for_cleanup_when_free_fails(self):
+        self.dd.close()
+        self.free.reset_mock()
+        self.dll.DD_btn.return_value = 0
+        self.free.side_effect = [OSError("free failed"), None]
+        with self.assertRaises(pydd.DDInitializationError) as raised:
+            pydd.PyDD(Path(__file__))
+        self.assertIn("free failed", str(raised.exception))
+        driver = raised.exception.cleanup_driver
+        self.assertTrue(driver.closed)
+        with self.assertRaises(pydd.DDError):
+            driver.key_press("q")
+        driver.close()
+        self.assertEqual(self.free.call_args_list, [call(12345), call(12345)])
 
     def test_missing_native_export_frees_library(self):
         self.dd.close()

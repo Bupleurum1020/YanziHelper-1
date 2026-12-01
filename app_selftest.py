@@ -133,6 +133,8 @@ def run(report_path: Path) -> int:
             import YanziHelper as module
         import tkinter as tk
         import pydd
+        from app_config import key_label
+        from keyboard_hook import WheelPulse
 
         config_path = (module.BUNDLED_CONFIG_FILE if report["frozen"]
                        else module.BASE_DIR / "config.example.ini")
@@ -176,20 +178,28 @@ def run(report_path: Path) -> int:
             "".join(traceback.format_exception(kind, value, tb))
         )
         ui = module.YanziHelper(root, start_listener=False)
+        # The production overlay still maps so Tk can check its native surface.
+        # Keep those simulated frames outside the visible desktop.
+        patch(ui.overlay, "_restore_position", lambda: ui.overlay.window.geometry("+30000+30000"))
         root.update_idletasks()
         require(root.state() == "withdrawn", "self-test unexpectedly displayed its window")
+        require(root.title() == f"妍姿助手 {module.APP_VERSION}", "main window version is missing")
         require(ui.hook._thread is None, "self-test unexpectedly started a keyboard listener")
         from desktop_ui import DEFAULT_SIZE
         # A withdrawn root can temporarily request scrollbars before the window
         # manager allocates its client area. Check the requested design viewport.
         width, height = ui.view.canvas.winfo_reqwidth(), ui.view.canvas.winfo_reqheight()
         min_width, min_height = root.minsize()
-        max_width = min(ui.view.px(DEFAULT_SIZE[0]), root.winfo_screenwidth())
-        max_height = min(ui.view.px(DEFAULT_SIZE[1]), root.winfo_screenheight())
+        max_width = min(round(ui.view.display_scale * DEFAULT_SIZE[0]), root.winfo_screenwidth())
+        max_height = min(round(ui.view.display_scale * DEFAULT_SIZE[1]), root.winfo_screenheight())
         require(min_width <= width <= max_width and min_height <= height <= max_height,
                 f"requested layout does not fit this display: {width}x{height}")
         require({"sy_low", "xl_low"} <= set(ui.key_combos), "missing dedicated lowest-health controls")
-        check("hidden_ui_and_layout", requested_width=width, requested_height=height)
+        require("overlay_settings" in ui.view.widgets, "missing overlay settings shortcut")
+        require(key_label("wheel_up") in ui.key_combos["sy1"].cget("values")
+                and key_label("wheel_up") not in ui.key_combos["sy2"].cget("values"),
+                "wheel appeared outside its supported trigger controls")
+        check("hidden_ui_and_layout", version=module.APP_VERSION, requested_width=width, requested_height=height)
 
         from PIL import ImageTk
         from desktop_ui import PALETTES
@@ -223,6 +233,7 @@ def run(report_path: Path) -> int:
         require(ui.macro_enabled, "legacy settings failed to enable")
         require(type(ui.dd) is pydd.PyDD and recorder.loaded == [module.DD_DLL],
                 "normal entry point did not open the HID 63340 library through PyDD")
+        dd = ui.dd
         report["input_backend"] = type(ui.dd).__name__
         check("dd_keyboard_backend")
         trace("e", ["f10", "f11"], "legacy_upper_hot_without_selection")
@@ -241,6 +252,7 @@ def run(report_path: Path) -> int:
             "wanqing": "1",
             "delay_ms": "5",
             "target_delay_ms": "5",
+            "loop_interval_s": ".08",
         }
         ui.apply_config(configured)
         require(ui.collect_config() == configured, "new settings failed UI roundtrip")
@@ -253,11 +265,17 @@ def run(report_path: Path) -> int:
         trace("e", ["tab", "f10", "f5", "f11"], "ally_upper_hot_then_lowest_hx")
         trace("3", ["tab", "f9", "f5", "f11"], "ally_dance_hot_then_lowest_hx")
         trace("2", ["f7", "f11"], "wanqing_keeps_current_target")
+        pump_until(lambda: ui.overlay.last_flow[0] == "保留目标", "overlay did not show actual late-target selection")
+        require("已提交 F7 → F11" in ui.status_label.cget("text"), "late-target flow status included unsent selection keys")
+        check("wanqing_status_matches_dispatched_keys")
         trace("2", ["tab", "f7", "f5", "f11"], "next_fengxiu_resumes_selection")
         require(ui.overlay.window.state() != "withdrawn", "running overlay hidden")
+        require(ui.overlay.heading.cget("text").startswith("妍姿助手"), "wrong Yunchang overlay title")
+        require(ui.overlay.surface.itemcget(ui.overlay.keycap_text, "text") == "V", "Yunchang overlay keycap mismatch")
         ui.events.put(("press", "v"))
         ui.events.put(("release", "v"))
         trace("e", ["f10", "f11"], "manual_target_skips_both_slots")
+        require(ui.overlay.surface.itemcget(ui.overlay.mode_text, "text") == "手动选人", "manual overlay text mismatch")
         trace("r", ["f8", "f11"], "manual_wangmu_then_hx")
         ui.events.put(("press", "v"))
         ui.events.put(("release", "v"))
@@ -272,6 +290,8 @@ def run(report_path: Path) -> int:
         pump_until(lambda: not ui.stopping, "Yunchang macro did not finish stopping")
         require(ui.overlay.window.state() != "withdrawn" and "助手已停止" in ui.overlay.heading.cget("text"),
                 "stopped overlay should retain its visible status")
+        require(ui.overlay.active_step is None, "stopped overlay kept a step highlighted")
+        check("overlay_shows_binding_and_stopped_state")
         configured.update(target_before="none", target_after="lowest")
         ui.apply_config(configured)
         ui.toggle_macro()
@@ -287,6 +307,26 @@ def run(report_path: Path) -> int:
         ui.stop_macro()
         pump_until(lambda: not ui.stopping, "two-slot targeting did not finish stopping")
 
+        wheel_config = {**configured, "target_before": "none", "target_after": "none",
+                        "sy1": "wheel_up", "xl1": "wheel_down", "wm1": "x1", "loop_interval_s": ".25"}
+        ui.apply_config(wheel_config)
+        require(ui.collect_config() == wheel_config, "mouse triggers failed UI roundtrip")
+        ui.toggle_macro()
+        require(ui.macro_enabled, "mouse trigger settings failed to enable")
+        offset = len(recorder.snapshot())
+        ui.events.put(("wheel", WheelPulse("wheel_up", time.monotonic(), 1)))
+        pump_until(lambda: len(recorder.snapshot()) >= offset + 2 and ui.waiting_hx, "wheel tap did not protect 回雪")
+        ui.events.put(("wheel", WheelPulse("wheel_up", time.monotonic(), 1)))
+        ui.events.put(("wheel", WheelPulse("wheel_down", time.monotonic(), 1)))
+        pump_until(lambda: ui.queued_trigger == "wheel_down", "latest wheel detent did not replace the queued request")
+        require(recorder.snapshot()[offset:] == ["f10", "f11"], "queued wheel effect ran before 回雪 protection ended")
+        pump_until(lambda: len(recorder.snapshot()) >= offset + 4, "latest wheel detent was not dispatched")
+        require(recorder.snapshot()[offset:] == ["f10", "f11", "f9", "f11"], "wheel ran an extra queued round")
+        check("wheel_one_shot_latest_handoff", keys=recorder.snapshot()[offset:])
+        trace("x1", ["f8", "f11"], "side_button_uses_keyboard_outputs")
+        ui.stop_macro()
+        pump_until(lambda: not ui.stopping, "mouse trigger checks did not finish stopping")
+
         configured = {**configured, "school": "feitian", "ft_loop_ms": "50"}
         ui.apply_config(configured)
         offset = len(recorder.snapshot())
@@ -295,6 +335,8 @@ def run(report_path: Path) -> int:
         pump_until(lambda: len(recorder.snapshot()) >= offset + 3, "Feitian loop timed out")
         loop_keys = recorder.snapshot()[offset:offset + 3]
         require(loop_keys == ["f10", "f11", "f12"], f"unexpected Feitian loop: {loop_keys}")
+        require("飞天助手" in ui.overlay.heading.cget("text") and "常态刷血" in ui.overlay.heading.cget("text"),
+                "Feitian overlay title or phase mismatch")
         check("feitian_healing_loop", keys=loop_keys)
         require(len(recorder.worker_ids) == 1, "macro output used more than one worker")
         require(threading.get_ident() not in recorder.worker_ids, "output ran on the Tk thread")
@@ -303,7 +345,7 @@ def run(report_path: Path) -> int:
         ui.on_close()
         if not ui.closed:
             pump_until(lambda: ui.closed, "application cleanup timed out")
-        require(ui.dd.closed and not recorder.held and recorder.freed == [1],
+        require(dd.closed and not recorder.held and recorder.freed == [1],
                 "application did not finish DD keyboard and library cleanup")
         require(ui.engine.close(timeout=0), "macro worker remains alive after application close")
         require(ui.hook._thread is None, "a global keyboard hook was started")

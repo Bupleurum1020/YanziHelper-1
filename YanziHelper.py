@@ -4,6 +4,7 @@ from __future__ import annotations
 import configparser
 import queue
 import sys
+import threading
 import time
 import tkinter as tk
 from contextlib import contextmanager
@@ -11,17 +12,18 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from app_config import (DEFAULTS, FEITIAN_GROUPS, TARGET_MODES, action_for, cw_finisher, feitian_steps,
-                        hotkey_sets, normalize_key, read_config_file,
+                        hotkey_sets, key_label, normalize_key, read_config_file,
                         target_slots, validate_config, write_config_file)
-from keyboard_hook import KeyboardHook
+from key_capture import KeyCapture
+from keyboard_hook import InputEvents, KeyboardHook, WHEEL_KEYS
 from desktop_ui import DesktopUI, StatusOverlay, configure_display
 from macro_engine import MacroEngine, PeriodicKey
-from pydd import DDError, PyDD
+from pydd import DDError, DDInitializationError, PyDD
 from foreground_guard import ForegroundGuard
-from dd_lifecycle import DDDriverSession, StopRequestError, ensure_administrator, run_guardian
-from dd_device import RestartRequired
-from dd_install import ensure_dd_driver
+from dd_lifecycle import APP_MUTEX, DDDriverSession, ProcessHandles, StopRequestError, ensure_administrator, run_guardian
+from dd_device import SERVICE, SERVICE_RUNNING, SERVICE_STOPPED, InstallationRestartRequired, RestartRequired
 
+APP_VERSION = "v2.02.1"
 BASE_DIR = Path(__file__).resolve().parent
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BASE_DIR
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -29,6 +31,7 @@ CONFIG_FILE = APP_DIR / "config.ini"
 BUNDLED_CONFIG_FILE = RESOURCE_DIR / "config.example.ini"
 DD_DLL = RESOURCE_DIR / "ddhid.63340.dll"
 COLOR_TITLE, COLOR_STOP, COLOR_RUN = "#654470", "#8b424d", "#246452"
+FEITIAN_OVERLAY_STATUS = {1: "常态刷血", 2: "召宠", 3: "献祭并召蝶", 4: "橙武特效与圣手", "game_macro": "游戏宏爆发"}
 
 
 def load_config():
@@ -62,9 +65,15 @@ def play_sound(filename):
 
 
 class YanziHelper:
-    def __init__(self, root: tk.Tk, dd=None, *, start_listener=True, device_session=None):
+    def __init__(self, root: tk.Tk, dd=None, *, start_listener=True, device_session=None, manage_dd=False):
         self.root, self.dd = root, dd
         self.device_session = device_session
+        self.manage_dd = manage_dd
+        self.device_starting = False
+        self.device_cleanup = False
+        self.device_rearm = False
+        self.dd_binding = None
+        self.device_close_deadline = None
         self.engine = None
         self.manual_target = False
         self.selection_keys = ()
@@ -74,7 +83,7 @@ class YanziHelper:
         self.overlay_snapshot = None
         self.yun_trigger = None
         self.queued_trigger = None
-        self.events = queue.Queue()
+        self.events = InputEvents()
         self.hook = KeyboardHook(self.events)
         self.foreground_guard = ForegroundGuard()
         self.macro_enabled = self.closing = self.closed = False
@@ -97,7 +106,7 @@ class YanziHelper:
             config_error = f"读取配置失败：{exc}"
         self.overlay = StatusOverlay(root)
         self.overlay.apply_settings(self.cfg)
-        root.title("妍姿助手")
+        root.title(f"妍姿助手 {APP_VERSION}")
         icon = RESOURCE_DIR / "24983.png"
         if icon.exists():
             try:
@@ -105,6 +114,9 @@ class YanziHelper:
             except tk.TclError:
                 pass
         self.view = DesktopUI(self, RESOURCE_DIR)
+        self.key_capture = KeyCapture(self)
+        for field, box in self.key_combos.items():
+            self.key_capture.bind(box, field)
         self.saved_settings = self.collect_config()
         for var in (*self.view.entry_values.values(), self.use_game_macro, self.wanqing, self.foreground_guard_enabled,
                     self.overlay.opacity):
@@ -115,18 +127,20 @@ class YanziHelper:
             try:
                 self.hook.start()
             except OSError as exc:
-                self.status_label.config(text=f"● 键盘钩子启动失败：{exc}", fg=COLOR_STOP)
+                self.status_label.config(text=f"● 键鼠钩子启动失败：{exc}", fg=COLOR_STOP)
         if config_error:
             self.status_label.config(text=config_error, fg=COLOR_STOP)
         self.poll_events()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def select_school(self, school):
-        if (school == self.view.page or self.macro_enabled or self.stopping or self.closing
-                or self.profile_dialog_active or self.pending_enable_config is not None):
+        if (school == self.view.page or self.stopping or self.closing or self.profile_dialog_active
+                or self.pending_enable_config is not None
+                or (self.macro_enabled and school not in ("advanced", self.view.school))):
             return
+        self.key_capture.cancel()
         self.view.select(school)
-        self.refresh_hotkey_cache()
+        self.refresh_hotkey_cache(clear_inputs=not self.macro_enabled)
 
     def update_macro_fields(self):
         macro = self.use_game_macro.get()
@@ -137,6 +151,8 @@ class YanziHelper:
                     self.key_combos[field].config(state="disabled" if macro else "readonly")
 
     def set_all_state(self, enable):
+        if not enable:
+            self.key_capture.cancel()
         self.view.lock_navigation(not enable)
         for combo in self.all_combos:
             combo.config(state="readonly" if enable else "disabled")
@@ -164,6 +180,7 @@ class YanziHelper:
         return data
 
     def apply_config(self, data):
+        self.key_capture.cancel()
         merged = {**DEFAULTS, **data}
         self.cfg = merged
         self.overlay.apply_settings(merged)
@@ -174,7 +191,7 @@ class YanziHelper:
         self.wanqing.set(merged["wanqing"] == "1")
         self.update_macro_fields()
         for key, cb in self.key_combos.items():
-            cb.set(merged[key].upper())
+            cb.set(key_label(merged[key]))
         for key, entry in self.entries.items():
             entry.delete(0, tk.END)
             entry.insert(0, merged[key])
@@ -182,7 +199,7 @@ class YanziHelper:
             self.view.widgets[field].set(TARGET_MODES.get(slot, slot))
         self.foreground_guard_enabled.set(merged["foreground_guard"] == "1")
         self.saved_settings = self.collect_config()
-        self.refresh_hotkey_cache()
+        self.refresh_hotkey_cache(clear_inputs=True)
 
     def save_current_config(self):
         if self.macro_enabled or self.stopping or self.pending_enable_config is not None or self.closing or self.profile_dialog_active:
@@ -235,68 +252,59 @@ class YanziHelper:
                 return
             self.status_label.config(text="● 配置已导入", fg=COLOR_TITLE)
 
-    def discard_pending_presses(self):
-        retained = []
-        while True:
-            try:
-                event = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if event[0] != "press":
-                retained.append(event)
-        for event in retained:
-            self.events.put(event)
-
     @contextmanager
     def profile_dialog(self):
         # Yukki / ssyb [UI-02]: suspend toggles while profile dialogs own input.
         # Native file dialogs run a nested event loop. Suspend the global toggle
         # too, so typing a filename cannot enable output or queue a later enable.
         self.profile_dialog_active = True
-        self.refresh_hotkey_cache()
-        self.discard_pending_presses()
+        self.key_capture.cancel()
+        self.refresh_hotkey_cache(clear_inputs=True)
         try:
             yield
         finally:
-            self.discard_pending_presses()
             self.profile_dialog_active = False
-            self.refresh_hotkey_cache()
+            self.refresh_hotkey_cache(clear_inputs=True)
 
     def refresh_save_reminder(self):
         current = self.collect_config()
         self.view.mark_settings_changed(not self.closing and current != self.saved_settings)
         return current
 
-    def refresh_hotkey_cache(self):
+    def refresh_hotkey_cache(self, *, clear_inputs=False, clear_wheel=False):
         current = self.refresh_save_reminder()
         cfg = self.active_config if self.macro_enabled else current
+        wheel_controls = {cfg["overlay_toggle"]}
         if cfg["school"] == "feitian":
             toggle = cfg["ft_toggle"]
             suppressed, watched = {cfg["ft_begin"], cfg["ft_confirm"]}, set()
             if cfg["ft_cw_begin"]:
                 suppressed.add(cfg["ft_cw_begin"])
+            wheel_controls.update(suppressed)
         else:
             toggle = cfg["toggle"]
             suppressed, watched = hotkey_sets(cfg)
         if cfg["overlay_toggle"]:
             suppressed.add(cfg["overlay_toggle"])
-        suspended = self.profile_dialog_active or self.closing
+        capture = self.key_capture.active
+        suspended = self.profile_dialog_active or capture or self.closing
         self.hook.configure("" if suspended else toggle, suppressed, watched,
-                            self.macro_enabled and not suspended)
+                            self.macro_enabled and not suspended,
+                            capture_mouse=capture and not self.closing and not self.profile_dialog_active,
+                            wheel_controls=wheel_controls & WHEEL_KEYS,
+                            clear_inputs=clear_inputs, clear_wheel=clear_wheel)
 
     def stop_macro(self, error=""):
+        self.key_capture.cancel()
         self.macro_enabled = False
         if self.closing:
             self.overlay.hide()
         else:
             self.overlay.show_stopped()
         self.pending_enable_config = None
+        self.device_rearm = False
         self.stop_error = error
-        self.refresh_hotkey_cache()
-        if error:
-            # A toggle queued before focus loss or an output fault belongs to
-            # the old run. It cannot authorize starting in a different window.
-            self.discard_pending_presses()
+        self.refresh_hotkey_cache(clear_inputs=True)
         self.stopping = self.engine is not None and not self.engine.stop()
         if self.stopping:
             self.set_all_state(False)
@@ -310,12 +318,48 @@ class YanziHelper:
         self.set_all_state(not self.closing)
         self.status_label.config(text=f"● 错误：{self.stop_error}" if self.stop_error else "● 已停止", fg=COLOR_STOP)
 
+    def cancel_device_start(self):
+        if self.device_starting:
+            self.device_starting = self.device_rearm = False
+            self.device_cleanup = True
+            try:
+                self.device_session.request_stop()
+            except StopRequestError:
+                # The close path reports a failed IPC request and exits so
+                # the guardian can fall back to watching the parent handle.
+                pass
+
+    def show_start_error(self, exc):
+        title, status, message = "无法启动", "启动失败", str(exc)
+        if isinstance(exc, InstallationRestartRequired):
+            title = status = "DD 安装需要重启"
+        elif isinstance(exc, RestartRequired):
+            title = status = "DD 停用待完成"
+            if isinstance(exc.snapshot, dict) and "service_state" in exc.snapshot:
+                snapshot = exc.snapshot
+                state = snapshot["service_state"]
+                service_status = {SERVICE_RUNNING: "正在运行", SERVICE_STOPPED: "已停止"}.get(state, "状态待确认")
+                details = [f"Windows 只读检查显示，{snapshot.get('service', SERVICE)} 服务{service_status}（状态 {state}）。"]
+                for device in snapshot.get("devices", ()):
+                    runtime = "已启动" if device["started"] else "处于停止状态"
+                    disabled = "已标记为禁用" if device["configured_disabled"] else "禁用标记为 0"
+                    details.append(f"虚拟设备 {device['instance']} {runtime}，{disabled}（设备问题代码 {device['problem']}）。")
+                message = "\n".join(details)
+            message += ("\n\n请保存工作，在 Windows 电源菜单选择「重新启动」，然后再次启用妍姿助手。"
+                        "\n如果已经重启仍看到此提示，请查看程序目录中 dd-driver-status.json 的本次记录。")
+        self.stop_macro(status)
+        with self.profile_dialog():
+            messagebox.showerror(title, message, parent=self.root)
+
     def toggle_macro(self):
-        if self.closing or self.stopping or self.profile_dialog_active:
+        if self.closing or self.stopping or self.profile_dialog_active or self.key_capture.active:
             return
         if self.macro_enabled or self.pending_enable_config is not None:
             self.stop_macro()
             play_sound("stop.wav")
+            return
+        if self.device_cleanup:
+            self.status_label.config(text="● 正在等待上一次 DD 启动任务结束…", fg=COLOR_TITLE)
             return
         try:
             cfg = validate_config(self.collect_config())
@@ -323,24 +367,106 @@ class YanziHelper:
                 self.foreground_guard.capture()
             else:
                 self.foreground_guard.clear()
-            if self.device_session is not None:
-                self.device_session.check_alive()
-            if self.dd is None:
-                self.dd = PyDD(DD_DLL)
-            if self.engine is None:
-                self.engine = MacroEngine(self.dd, self.events, output_allowed=self.foreground_guard.allows_output,
-                                          skip_key=self.skip_target_key)
-            if not self.engine.ready:
+            if self.manage_dd and self.dd is None:
+                if not DD_DLL.is_file():
+                    raise DDError(f"找不到 DD DLL: {DD_DLL}")
                 self.pending_enable_config = cfg
                 self.set_all_state(False)
-                self.status_label.config(text="● 正在恢复按键状态…", fg=COLOR_TITLE)
-                self.engine.recover()
-            else:
-                self.enable_config(cfg)
+                self.status_label.config(text="● 正在准备 DD 设备…", fg=COLOR_TITLE)
+                if self.device_session is None:
+                    session = DDDriverSession(Path(__file__), APP_DIR / "dd-driver-status.json", APP_DIR / "driver")
+                    session.begin()
+                    self.device_session = session
+                    self.device_starting = True
+                elif not self.device_starting and self.dd_binding is None:
+                    self.device_session.check_alive()
+                    self.bind_dd()
+                return
+            if self.dd is None:
+                self.dd = PyDD(DD_DLL)
+            self.start_engine(cfg)
         except (ValueError, DDError, OSError) as exc:
-            self.stop_macro(str(exc))
+            self.show_start_error(exc)
+
+    def start_engine(self, cfg):
+        if self.engine is None:
+            self.engine = MacroEngine(self.dd, self.events, output_allowed=self.foreground_guard.allows_output,
+                                      skip_key=self.skip_target_key)
+        if not self.engine.ready:
+            self.pending_enable_config = cfg
+            self.set_all_state(False)
+            self.status_label.config(text="● 正在恢复按键状态…", fg=COLOR_TITLE)
+            self.engine.recover()
+        else:
+            self.enable_config(cfg)
+
+    def bind_dd(self):
+        result = queue.SimpleQueue()
+
+        def load():
+            try:
+                result.put((PyDD(DD_DLL), None))
+            except Exception as exc:
+                result.put((None, exc))
+
+        threading.Thread(target=load, name="YanziDDInitialization", daemon=True).start()
+        self.dd_binding = result
+
+    def finish_dd_binding(self):
+        if self.dd_binding is not None:
+            try:
+                self.dd, error = self.dd_binding.get_nowait()
+            except queue.Empty:
+                return False
+            self.dd_binding = None
+            if error is not None:
+                if isinstance(error, DDInitializationError):
+                    self.dd = error.cleanup_driver
+                if not self.closing:
+                    self.show_start_error(error)
+                    if self.dd is not None:
+                        self.on_close()
+            elif not self.closing and self.pending_enable_config is not None:
+                self.start_engine(self.pending_enable_config)
+        return True
+
+    def poll_device_start(self):
+        session = self.device_session
+        phase = session.poll_startup().get("phase")
+        if phase == "confirm_install" and not session.install_requested:
+            if not self.events.empty():
+                return
+            if self.pending_enable_config is None:
+                self.cancel_device_start()
+                return
+            # The installer dialog takes focus from the guarded game window.
+            guarded = self.pending_enable_config["foreground_guard"] == "1"
             with self.profile_dialog():
-                messagebox.showerror("无法启动", str(exc), parent=self.root)
+                approved = messagebox.askyesno(
+                    "安装 DD 驱动",
+                    "未检测到 DD HID 63340 驱动。是否安装随包附带的 DD 虚拟键盘驱动？",
+                    default="no", parent=self.root)
+            if self.closing:
+                return
+            if approved and self.pending_enable_config is not None:
+                session.approve_install()
+                self.device_rearm = guarded
+                self.status_label.config(text="● 正在安装 DD 驱动…", fg=COLOR_TITLE)
+            else:
+                self.stop_macro()
+                self.cancel_device_start()
+        elif phase == "ready":
+            self.device_starting = False
+            if self.device_rearm:
+                self.device_rearm = False
+                self.stop_macro()
+                self.status_label.config(text="● DD 驱动已准备，请切回游戏窗口重新启用。", fg=COLOR_TITLE)
+            elif self.pending_enable_config is not None:
+                self.bind_dd()
+        elif phase == "cancelled":
+            self.device_starting = False
+            self.device_session = None
+            self.stop_macro()
 
     def skip_target_key(self, key):
         return self.manual_target and key in self.selection_keys
@@ -352,7 +478,7 @@ class YanziHelper:
 
     def update_overlay(self):
         if self.active_config["school"] == "yunchang":
-            slots = [("手动选人" if self.manual_target and i in (0, 2) else label)
+            slots = [("手动选人" if self.manual_target and i in (0, 2) and label != "保留目标" else label)
                      for i, (_, label) in enumerate(self.flow_steps)]
             status = "运行中" if self.yun_trigger else "等待触发"
             if self.queued_trigger:
@@ -361,13 +487,15 @@ class YanziHelper:
                 status = "回雪二段保护" + ((" · 接" + self.yun_flow(self.queued_trigger)[1][1])
                                           if self.queued_trigger else "")
             self.overlay.show(slots, self.manual_target, status, self.overlay_step,
-                              hotkey=self.active_config["overlay_toggle"], protecting=self.waiting_hx)
+                              hotkey=self.active_config["overlay_toggle"], protecting=self.waiting_hx,
+                              school="yunchang")
         else:
             shown = [(i, label) for i, (key, label) in enumerate(self.flow_steps)
                      if not self.skip_target_key(key)]
             active = next((j for j, (i, _) in enumerate(shown) if i == self.overlay_step), None)
-            self.overlay.show([label for _, label in shown], self.manual_target, "运行中", active,
-                              hotkey=self.active_config["overlay_toggle"])
+            status = FEITIAN_OVERLAY_STATUS[self.ft_phase]
+            self.overlay.show([label for _, label in shown], self.manual_target, status, active,
+                              hotkey=self.active_config["overlay_toggle"], school="feitian")
 
     def yun_flow(self, trigger=None):
         cfg = self.active_config
@@ -390,7 +518,7 @@ class YanziHelper:
         fields = ("ft_target_key", "ft_self") if cfg["school"] == "feitian" else ("target_low_key", "target_ally_key")
         self.selection_keys = tuple(cfg[field] for field in fields if cfg[field])
         self.macro_enabled = True
-        self.refresh_hotkey_cache()
+        self.refresh_hotkey_cache(clear_wheel=True)
         self.set_all_state(False)
         self.status_label.config(text="● 运行中", fg=COLOR_RUN)
         if cfg["school"] == "feitian":
@@ -459,6 +587,13 @@ class YanziHelper:
         self.engine.release("game_macro")
         self.status_label.config(text="● 游戏宏爆发 · 看到碧蝶按通用确认键，未出蝶可重按爆发键", fg=COLOR_RUN)
 
+    def show_submission(self, key, steps):
+        status = f"● 运行中 · 已收到 {key_label(key)}"
+        if steps:
+            sequence = " → ".join(key_label(step) for step, _ in steps if not self.skip_target_key(step))
+            status += f"，已提交 {sequence}"
+        self.status_label.config(text=status, fg=COLOR_RUN)
+
     def refresh_overlay_progress(self):
         snapshot = self.engine.overlay_state()
         if not isinstance(snapshot, tuple) or snapshot == self.overlay_snapshot:
@@ -471,11 +606,16 @@ class YanziHelper:
             self.queued_trigger = queued or (current if current != self.yun_trigger else None)
             self.flow_steps = self.yun_flow(self.yun_trigger)
             if progress:
+                cfg = self.active_config
+                is_wanqing_fengxiu = cfg["wanqing"] == "1" and progress[0] == cfg["fx1"]
                 if len(progress) == 3 and progress[2]:
                     self.flow_steps = (("", "保留目标"), self.flow_steps[1], ("", "保留目标"), self.flow_steps[3])
                     self.overlay_step = (1, 3)[progress[1]]
+                    self.show_submission(progress[0], ((cfg["fx2"], 0), (cfg["hx2"], 0)))
                     self.update_overlay()
                     return
+                if is_wanqing_fengxiu:
+                    self.show_submission(progress[0], action_for(cfg, progress[0])[0])
                 # The executable sequence omits empty target slots. Two slots may
                 # use the same key, so map by sequence position, not by key name.
                 positions = [i for i, (_, label) in enumerate(self.flow_steps)
@@ -498,7 +638,22 @@ class YanziHelper:
     def poll_events(self):
         if self.closing:
             return
-        if self.device_session is not None:
+        if ((self.macro_enabled or (self.pending_enable_config is not None and not self.device_rearm))
+                and not self.foreground_guard.allows_output()):
+            self.stop_macro("目标窗口已离开前台，请回到目标窗口重新启用。")
+        if self.device_cleanup:
+            try:
+                finished = self.device_session.close()
+            except StopRequestError:
+                self.on_close()
+                return
+            except DDError as exc:
+                finished = True
+                self.show_start_error(exc)
+            if finished:
+                self.device_session = None
+                self.device_cleanup = False
+        elif not self.device_starting and self.device_session is not None:
             try:
                 self.device_session.check_alive()
             except DDError as exc:
@@ -507,9 +662,6 @@ class YanziHelper:
                     messagebox.showerror("DD 设备监护中断", str(exc), parent=self.root)
                 self.on_close()
                 return
-        if ((self.macro_enabled or self.pending_enable_config is not None)
-                and not self.foreground_guard.allows_output()):
-            self.stop_macro("目标窗口已离开前台，请回到目标窗口重新启用。")
         # Tk is only accessed on this thread; the hook only enqueues events.
         for _ in range(200):
             try:
@@ -522,9 +674,19 @@ class YanziHelper:
                 self.finish_stop()
             elif event == "recovered" and self.pending_enable_config is not None and self.engine.ready:
                 self.enable_config(self.pending_enable_config)
-            elif event == "press":
-                if self.profile_dialog_active:
+            elif event == "capture":
+                self.key_capture.mouse(value)
+            elif event in ("press", "wheel_control", "wheel", "wheel_first"):
+                if self.profile_dialog_active or self.key_capture.active:
                     continue
+                wheel_skill = event in ("wheel", "wheel_first")
+                if wheel_skill:
+                    if not self.macro_enabled:
+                        continue
+                    if self.engine.wheel_is_protected_at(value.when):
+                        if event == "wheel_first" or self.events.has_pending_press(hotkey_sets(self.active_config)[0]):
+                            continue
+                    value = value.key
                 cfg = self.active_config if self.macro_enabled else self.collect_config()
                 if value == cfg["ft_toggle" if cfg["school"] == "feitian" else "toggle"]:
                     self.toggle_macro()
@@ -536,18 +698,41 @@ class YanziHelper:
                     action = action_for(self.active_config, value)
                     if action:
                         steps, repeat, interval = action
-                        options = {}
+                        options = {"wheel": True} if wheel_skill else {}
+                        if wheel_skill:
+                            repeat = False
                         if cfg["wanqing"] == "1":
                             options["skill_key"] = next(key for key, _ in steps if key not in self.selection_keys)
                             if value == cfg["fx1"]:
                                 options["keep_after"] = cfg["xl2"]
                                 options["kept_steps"] = ((cfg["fx2"], 0), (cfg["hx2"], float(cfg["delay_ms"]) / 1000))
                         if self.engine.submit(value, steps, repeat, interval, wait_for_hx=True, **options):
-                            sequence = " → ".join(key.upper() for key, _ in steps if not self.skip_target_key(key))
-                            self.status_label.config(
-                                text=f"● 运行中 · 已收到 {value.upper()}，已提交 {sequence}", fg=COLOR_RUN)
+                            self.show_submission(value, () if "kept_steps" in options else steps)
             elif event == "release" and self.engine:
                 self.engine.release(value)
+        # A queued stop or focus loss must clear output authorization before
+        # an asynchronous result can open a dialog or start the macro.
+        if self.device_starting and self.events.empty():
+            try:
+                self.poll_device_start()
+            except (DDError, OSError) as exc:
+                session = self.device_session
+                self.cancel_device_start()
+                if session.finished:
+                    self.device_session = None
+                    self.device_cleanup = False
+                if (self.pending_enable_config is not None or not session.finished
+                        or (session.install_requested and isinstance(exc, InstallationRestartRequired))):
+                    self.show_start_error(exc)
+        if self.closing:
+            return
+        if self.events.empty():
+            try:
+                self.finish_dd_binding()
+            except (ValueError, DDError, OSError) as exc:
+                self.show_start_error(exc)
+        if self.closing:
+            return
         if self.macro_enabled:
             self.refresh_overlay_progress()
         if (self.macro_enabled and self.active_config["school"] == "feitian"
@@ -559,6 +744,7 @@ class YanziHelper:
         if self.closing:
             return
         self.closing = True
+        self.hook.close(timeout=0)
         self.stop_macro()
         self.status_label.config(text="● 正在退出，释放按键与监听…", fg=COLOR_TITLE)
         if self.poll_id is not None:
@@ -574,7 +760,8 @@ class YanziHelper:
     def finish_close(self):
         hook_stopped = self.hook.close(timeout=0.1)
         engine_stopped = self.engine is None or self.engine.close(timeout=0.1)
-        if not (hook_stopped and engine_stopped):
+        binding_finished = self.finish_dd_binding()
+        if not (hook_stopped and engine_stopped and binding_finished):
             detail = self.hook.cleanup_error or "等待正在发送的按键抬起…"
             self.status_label.config(text=f"● 正在退出：{detail}", fg=COLOR_TITLE)
             self.root.after(100, self.finish_close)
@@ -587,12 +774,19 @@ class YanziHelper:
                 self.root.after(self.close_retry_ms, self.finish_close)
                 self.close_retry_ms = min(self.close_retry_ms * 2, 2000)
                 return
+            self.dd = None
         if self.device_session is not None:
             try:
                 if not self.device_session.close():
-                    self.status_label.config(text="● 正在退出，停用 DD 设备并确认驱动停止…", fg=COLOR_TITLE)
-                    self.root.after(100, self.finish_close)
-                    return
+                    if self.device_close_deadline is None:
+                        self.device_close_deadline = time.monotonic() + 12
+                    if time.monotonic() < self.device_close_deadline:
+                        self.status_label.config(text="● 正在退出，停用 DD 设备并确认驱动停止…", fg=COLOR_TITLE)
+                        self.root.after(100, self.finish_close)
+                        return
+                    messagebox.showerror("DD 驱动尚未确认停止",
+                                         "监护进程仍在后台清理 DD 设备。请稍后查看状态文件 dd-driver-status.json；"
+                                         "如果仍未确认停止，请重启电脑后复核。", parent=self.root)
             except StopRequestError as exc:
                 # Hook, worker and DLL are already closed. Exiting the parent
                 # lets the independent guardian use its process-death fallback.
@@ -600,13 +794,15 @@ class YanziHelper:
                                      f"{exc}\n程序将退出，由独立监护进程继续尝试停用。"
                                      "当前尚未确认驱动停止；请检查 dd-driver-status.json，必要时重启系统。",
                                      parent=self.root)
-            except RestartRequired:
+            except RestartRequired as exc:
                 messagebox.showerror("DD 停用需要重启",
-                                     "如需游玩其他游戏，请先重启电脑，确保 DD 驱动完全停止。",
+                                     f"{exc}\n如需游玩其他游戏，请先重启电脑，复核 DD 驱动是否已停止。",
                                      parent=self.root)
+            except InstallationRestartRequired as exc:
+                messagebox.showerror("DD 安装需要重启", str(exc), parent=self.root)
             except DDError as exc:
                 messagebox.showerror("DD 驱动尚未确认停止",
-                                     f"{exc}\n请查看程序目录的 dd-driver-status.json；必要时重启系统。",
+                                     f"{exc}\n请查看程序目录的 dd-driver-status.json，并在重启电脑后复核。",
                                      parent=self.root)
         try:
             import winsound
@@ -619,9 +815,10 @@ class YanziHelper:
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else None
-    if len(sys.argv) == 6 and mode == "--dd-guardian":
+    if len(sys.argv) in (6, 7) and mode == "--dd-guardian":
+        options = [Path(sys.argv[6])] if len(sys.argv) == 7 else []
         raise SystemExit(run_guardian(int(sys.argv[2]), int(sys.argv[3]),
-                                     Path(sys.argv[4]), Path(sys.argv[5])))
+                                     Path(sys.argv[4]), Path(sys.argv[5]), *options))
     if len(sys.argv) == 3 and mode == "--self-test":
         from app_selftest import run
         configure_display()
@@ -632,24 +829,18 @@ def main():
     try:
         if not ensure_administrator():
             return
+        handles = ProcessHandles()
+        instance = handles.acquire(APP_MUTEX)
     except (DDError, OSError) as exc:
         messagebox.showerror("无法启动", str(exc))
         return
-    configure_display()
-    root = tk.Tk()
-    root.withdraw()
+    root = None
     app = None
-    device_session = None
     try:
-        if not ensure_dd_driver(APP_DIR / "driver", lambda: messagebox.askyesno(
-                "安装 DD 驱动",
-                "未检测到 DD HID 63340 驱动。妍姿助手需要安装随包附带的 DD 虚拟键盘驱动才能运行。\n\n"
-                "是否现在安装？安装完成后将继续启动妍姿助手。",
-                default="no", parent=root)):
-            return
-        device_session = DDDriverSession(Path(__file__), APP_DIR / "dd-driver-status.json")
-        device_session.start()
-        app = YanziHelper(root, device_session=device_session)
+        configure_display()
+        root = tk.Tk()
+        root.withdraw()
+        app = YanziHelper(root, manage_dd=True)
         root.deiconify()
         root.mainloop()
     except (DDError, OSError) as exc:
@@ -657,23 +848,23 @@ def main():
     finally:
         # Normal window closure waits for the guardian in finish_close(). If
         # mainloop exits early, release the sender before requesting shutdown.
-        request_stop = app is None
-        if app is None:
-            root.destroy()
-        elif not app.closed:
-            app.hook.close()
-            request_stop = app.engine is None or app.engine.close()
-            if request_stop and app.dd is not None:
+        try:
+            if app is None and root is not None:
+                root.destroy()
+            elif app is not None and not app.closed:
+                hook_stopped = app.hook.close()
+                engine_stopped = app.engine is None or app.engine.close()
+                safe_to_stop = hook_stopped and engine_stopped and app.dd_binding is None
                 try:
-                    app.dd.close()
+                    if safe_to_stop and app.dd is not None:
+                        app.dd.close()
+                    if safe_to_stop and app.device_session is not None:
+                        app.device_session.request_stop()
                 except (DDError, OSError):
                     # The guardian also watches the parent process handle.
-                    request_stop = False
-        if request_stop and device_session is not None:
-            try:
-                device_session.request_stop()
-            except DDError:
-                pass  # Parent exit also signals the guardian if IPC has failed.
+                    pass
+        finally:
+            handles.release(instance)
 
 
 if __name__ == "__main__":

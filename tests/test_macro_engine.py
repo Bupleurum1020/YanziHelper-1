@@ -165,6 +165,120 @@ class MacroEngineTests(unittest.TestCase):
         self.assertTrue(self.dd.wait_count(2))
         self.assertEqual(self.dd.calls, ["hx", "new"])
 
+    def test_one_detent_runs_all_steps_once_even_for_a_repeat_capable_skill(self):
+        for trigger in ("wheelup", "wheeldown"):
+            with self.subTest(trigger=trigger):
+                start = len(self.dd.calls)
+                self.engine.submit(trigger, (("ally", 0), ("hot", 0), ("lowest", 0), ("hx", 0)),
+                                   repeat=True, interval=.04, wheel=True)
+                self.assertTrue(self.dd.wait_count(start + 4))
+                self.assertFalse(self.dd.wait_count(start + 5, timeout=.08))
+                self.assertEqual(self.dd.calls[start:], ["ally", "hot", "lowest", "hx"])
+
+    def test_wheel_and_physical_selections_replace_one_slot_until_actual_hx_keyup(self):
+        interval = .18
+        self.dd.block_key = "hx"
+        self.engine.submit("wheelup", (("hot", 0), ("hx", 0)), interval=interval, wheel=True)
+        self.assertTrue(self.dd.entered.wait(1))
+        self.assertTrue(self.engine.wheel_is_protected_at(time.monotonic()))
+        self.engine.submit("wheelup", (("old-up", 0),), interval=interval, wheel=True)
+        self.engine.submit("xbutton1", (("old-side", 0),), True, interval, wait_for_hx=True)
+        self.engine.release("xbutton1")
+        self.engine.submit("wheeldown", (("old-down", 0),), interval=interval, wheel=True)
+        self.assertEqual(self.engine.current_triggers(), ("wheelup", "wheeldown"))
+        completed_at = time.monotonic()
+        self.dd.unblock.set()
+        self.assertFalse(self.dd.wait_count(3, timeout=.04))
+        self.engine.submit("e", (("latest-keyboard", 0),), True, interval, wait_for_hx=True)
+        self.engine.release("e")
+        self.assertTrue(self.dd.wait_count(3))
+        self.assertGreaterEqual(self.dd.times[2] - completed_at, .175)
+        self.assertFalse(self.dd.wait_count(4, timeout=.22))
+        self.assertEqual(self.dd.calls, ["hot", "hx", "latest-keyboard"])
+
+    def test_continuous_rolling_runs_once_per_window_then_only_finishes_the_latest(self):
+        interval = .12
+        self.engine.submit("wheelup", (("first", 0), ("hx", 0)), interval=interval, wheel=True)
+        for round_number in range(1, 4):
+            self.assertTrue(self.dd.wait_count(round_number * 2))
+            for _ in range(4):
+                self.engine.submit("wheelup", (("older", 0), ("hx", 0)), interval=interval, wheel=True)
+            steps = ((f"latest-{round_number}", 0), ("hx", 0))
+            self.engine.submit("wheeldown", steps, interval=interval, wheel=True)
+        self.assertTrue(self.dd.wait_count(8))
+        self.assertFalse(self.dd.wait_count(9, timeout=.18))
+        self.assertEqual(self.dd.calls, ["first", "hx", "latest-1", "hx", "latest-2", "hx", "latest-3", "hx"])
+        for index in (2, 4, 6):
+            self.assertGreaterEqual(self.dd.times[index] - self.dd.times[index - 1], .115)
+
+    def test_wheel_honors_real_hx_after_physical_tap_then_slow_wheel_starts_immediately(self):
+        interval = .18
+        self.dd.block_key = "hx"
+        self.engine.submit("e", (("hot", 0), ("hx", 0)), True, interval, wait_for_hx=True)
+        self.engine.release("e")
+        self.assertTrue(self.dd.entered.wait(1))
+        done = time.monotonic()
+        self.dd.unblock.set()
+        deadline = time.monotonic() + .15
+        while not self.engine.idle and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.assertTrue(self.engine.idle)
+        self.assertFalse(self.engine.overlay_state()[3])
+        self.assertTrue(self.engine.wheel_is_protected_at(done))
+        self.engine.submit("wheelup", (("next", 0),), interval=interval, wheel=True)
+        self.assertTrue(self.dd.wait_count(3))
+        self.assertGreaterEqual(self.dd.times[2] - done, .175)
+        self.assertFalse(self.dd.wait_count(4, timeout=.23))
+        now = time.monotonic()
+        self.assertFalse(self.engine.wheel_is_protected_at(now))
+        self.engine.submit("wheeldown", (("slow", 0),), interval=interval, wheel=True)
+        self.assertTrue(self.dd.wait_count(4, timeout=.12))
+        self.assertEqual(self.dd.calls, ["hot", "hx", "next", "slow"])
+
+    def test_wheel_handoff_uses_last_real_gcd_and_can_skip_manual_targets(self):
+        self.engine.close()
+        self.engine = MacroEngine(self.dd, self.events, skip_key=lambda key: key in {"ally", "lowest"})
+        self.dd.block_key = "xl"
+        self.engine.submit("wheelup", (("ally", 0), ("xl", 0), ("lowest", 0), ("hx", 0)),
+                           interval=.05, wheel=True, skill_key="xl")
+        self.assertTrue(self.dd.entered.wait(1))
+        self.engine.submit("side", (("sy", 0), ("hx", 0)), wait_for_hx=True, skill_key="sy")
+        self.engine.release("side")
+        self.engine.submit("wheeldown", (("wrong-fx", 0),), interval=.05, wheel=True, skill_key="fx",
+                           keep_after="xl", kept_steps=(("fx", 0), ("hx", 0)))
+        self.dd.unblock.set()
+        self.assertTrue(self.dd.wait_count(4))
+        self.assertEqual(self.dd.calls, ["xl", "hx", "fx", "hx"])
+
+    def test_stop_close_foreground_loss_and_driver_failure_discard_pending_wheel(self):
+        for reason in ("stop", "close", "foreground", "driver"):
+            with self.subTest(reason=reason):
+                dd = RecordingDD()
+                dd.block_key = "hx"
+                if reason == "driver":
+                    dd.fail_key = "hx"
+                allowed = threading.Event()
+                allowed.set()
+                events = queue.Queue()
+                engine = MacroEngine(dd, events, output_allowed=allowed.is_set)
+                try:
+                    engine.submit("wheelup", (("hx", 0), ("still-current", 0)), interval=.02, wheel=True)
+                    self.assertTrue(dd.entered.wait(1))
+                    engine.submit("wheeldown", (("must-not-run", 0),), interval=.02, wheel=True)
+                    if reason == "stop":
+                        self.assertFalse(engine.stop())
+                    elif reason == "close":
+                        self.assertFalse(engine.close(timeout=0))
+                    elif reason == "foreground":
+                        allowed.clear()
+                    dd.unblock.set()
+                    if reason != "close":
+                        self.assertEqual(events.get(timeout=1)[0], "stopped" if reason == "stop" else "error")
+                    self.assertFalse(dd.wait_count(2, timeout=.05))
+                finally:
+                    dd.unblock.set()
+                    self.assertTrue(engine.close())
+
     def test_target_hot_lowest_hx_order_and_delays(self):
         self.engine.submit(
             "e", (("ally", 0), ("hot", 0.025), ("lowest", 0.025), ("hx", 0.025))

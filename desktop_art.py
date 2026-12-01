@@ -5,24 +5,35 @@ from pathlib import Path
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageOps
 
 
-# Position of the face in each original, in fractions of the image width/height.
+# Each source records the complete head bounds, its target position/zoom,
+# the start of the scenery overlap, and a figure-free scenery rectangle.
 ARTWORK = {
-    "yunchang": ("yunshang.png", 0.495, 0.29),
-    "feitian": ("feitian.png", 0.408, 0.23),
+    "yunchang": ("yunshang.png", (771, 105, 939, 321), .60, .260, .91, 1490, (0, 32, 476, 448)),
+    "feitian": ("feitian.png", (522, 33, 753, 237), .43, .245, .88, 1340, (915, 0, 1710, 390)),
 }
-RAIL_WASH = (
-    (0.00, 246), (0.10, 242), (0.19, 230), (0.25, 170), (0.31, 35),
-    (0.37, 5), (0.79, 5), (0.88, 40), (0.95, 208), (1.00, 243),
-)
 
 
-def _rail_mask(width, height):
+def _rail_mask(width, height, top, bottom):
+    # Keep the caption and navigation legible without washing out the face.
+    stops = ((0, 218), (round(top * .68), 203), (top, 0), (bottom, 0),
+             (max(bottom, round(height * .82)), 0), (round(height * .92), 73),
+             (round(height * .97), 180), (height, 220))
     levels = []
-    for (_, start_alpha), (end, end_alpha) in zip(RAIL_WASH, RAIL_WASH[1:]):
-        length = round(end * height) - len(levels)
+    for (_, start_alpha), (end, end_alpha) in zip(stops, stops[1:]):
+        length = end - len(levels)
         levels.extend(round(start_alpha + (end_alpha - start_alpha) * i / length)
                       for i in range(length))
     return Image.frombytes("L", (1, height), bytes(levels)).resize((width, height))
+
+
+def rounded_fill(size, radius, fill, outline=None):
+    """Draw antialiased furniture for Tk's actual controls and overlay."""
+    width, height = size
+    detail = 3
+    image = Image.new("RGBA", (width * detail, height * detail))
+    ImageDraw.Draw(image).rounded_rectangle((0, 0, image.width - 1, image.height - 1),
+                                           radius * detail, fill, outline, width=detail)
+    return image.resize(size, Image.Resampling.LANCZOS)
 
 
 class Backdrops:
@@ -32,58 +43,81 @@ class Backdrops:
         self.scene_key = None
         self.scene = None
 
-    def _landscape(self, school, size, rail):
-        filename, face_x, face_y = ARTWORK[school]
+    def _landscape(self, school, size, rail, navigation_bottom):
+        filename, head, align, relative_top, zoom, safe_edge, scenery = ARTWORK[school]
         if school not in self.originals:
             with Image.open(self.asset_dir / filename) as original:
                 self.originals[school] = original.convert("RGB")
         original = self.originals[school]
         width, height = size
         source_width, source_height = original.size
-        face_x *= source_width
-        face_y *= source_height
-        target_x, target_y = rail * 0.50, height * 0.36
-        natural_scale = max(height / source_height, target_y / face_y)
-        fit_right = (width - target_x) / (source_width - face_x)
-        scale = max(natural_scale, min(fit_right, natural_scale * 1.23))
-        left = max(0.0, face_x - target_x / scale)
-        top = max(0.0, min(face_y - target_y / scale, source_height - height / scale))
-        drawn = min(width, max(1, int((source_width - left) * scale)))
-        crop = (left, top, min(source_width, left + drawn / scale),
-                min(source_height, top + height / scale))
-        scene = original.resize((drawn, height), Image.Resampling.LANCZOS, box=crop)
-        if drawn == width:
-            return scene
+        x1, y1, x2, y2 = head
+        head_x = (x1 + x2) / 2
+        clearance = max(9, round(rail * .037))
+        head_top = min(round(height * .44), max(round(height * relative_top), navigation_bottom + clearance))
+        scale = min(height * zoom / source_height, rail * .74 / (x2 - x1))
+        half = (x2 - x1) * scale / 2
+        target_x = max(half + clearance, min(rail - half - clearance, rail * align))
+        left = max(0.0, head_x - target_x / scale)
+        pad_top = max(0, round(head_top - y1 * scale))
+        drawn_w = min(width, max(1, round((source_width - left) * scale)))
+        drawn_h = min(height - pad_top, max(1, round(source_height * scale)))
+        crop = (left, 0, min(source_width, left + drawn_w / scale), min(source_height, drawn_h / scale))
+        image = original.resize((drawn_w, drawn_h), Image.Resampling.LANCZOS, box=crop)
+        self.portrait_box = (round((x1 - left) * scale), pad_top + round(y1 * scale),
+                             round((x2 - left) * scale), pad_top + round(y2 * scale))
+        scene = Image.new("RGB", size)
+        scene.paste(image, (0, pad_top))
+        if drawn_w < width:
+            # Keep the whole figure, including its ornaments and clothing,
+            # uniformly scaled. Wide form areas borrow a second, figure-free
+            # view from the same artwork with a feathered scenery overlap.
+            seam = min(drawn_w - 1, max(rail, round((safe_edge - left) * scale)))
+            landscape = self._panorama_tail(original, scenery, (width - seam, drawn_h), drawn_w - seam)
+            scene.paste(landscape, (seam, pad_top), landscape.getchannel("A"))
+        if pad_top:
+            # Extend only the sky and upper scenery into the washed navigation area.
+            strip_h = max(1, min(pad_top, drawn_h, round(y1 * scale)))
+            edge = ImageOps.flip(scene.crop((0, pad_top, width, pad_top + strip_h)))
+            scene.paste(self._extend(edge, (width, pad_top), 0), (0, 0))
+        bottom = pad_top + drawn_h
+        if bottom < height:
+            remaining = height - bottom
+            edge = ImageOps.flip(scene.crop((0, max(pad_top, bottom - remaining), width, bottom)))
+            scene.paste(self._extend(edge, (width, remaining), 180), (0, bottom))
+        return scene
 
-        # Wide windows can exhaust the scenery to the right of the anchored face.
-        # Reflect only the outer landscape strip. Blur the extension progressively
-        # so its edge meets the full-resolution original at the same column.
-        gap = width - drawn
-        strip_width = min(drawn, gap, max(1, round(source_width * scale * 0.18)))
-        strip = ImageOps.mirror(scene.crop((drawn - strip_width, 0, drawn, height)))
-        extension = strip.resize((gap, height), Image.Resampling.BICUBIC)
-        blur = extension.filter(ImageFilter.GaussianBlur(radius=max(2, height / 110)))
-        fade = Image.linear_gradient("L").rotate(90).resize((gap, height))
-        extended = Image.new("RGB", size)
-        extended.paste(scene)
-        extended.paste(Image.composite(blur, extension, fade), (drawn, 0))
-        return extended
+    def _panorama_tail(self, original, bounds, size, overlap):
+        backdrop = original.crop(bounds)
+        tail = ImageOps.fit(backdrop, size, Image.Resampling.BICUBIC, centering=(.5, .49))
+        mask = Image.new("L", size, 255)
+        fade = Image.linear_gradient("L").rotate(90).resize((overlap, size[1]))
+        mask.paste(fade, (0, 0))
+        tail.putalpha(mask)
+        return tail
 
-    def render(self, school, size, rail, panels, accent):
+    def _extend(self, edge, size, fade_angle):
+        extension = edge.resize(size, Image.Resampling.BICUBIC)
+        blur = extension.filter(ImageFilter.GaussianBlur(radius=max(2, min(size) / 8)))
+        fade = Image.linear_gradient("L").rotate(fade_angle).resize(size).point(lambda value: value * value // 255)
+        return Image.composite(extension, blur, fade)
+
+    def render(self, school, size, rail, panels, accent, *, navigation_bottom=None):
         """Return RGB pixels. Panel rectangles and their corner radii are in pixels."""
         width, height = size
-        rail = min(width, max(0, int(rail)))
-        key = (school, width, height, rail, accent)
+        rail = min(width, max(1, int(rail)))
+        navigation_bottom = round(height * .22) if navigation_bottom is None else navigation_bottom
+        key = (school, width, height, rail, accent, navigation_bottom)
         if key != self.scene_key:
-            scene = self._landscape(school, size, rail)
+            scene = self._landscape(school, size, rail, navigation_bottom)
             ink = ImageColor.getrgb(accent)
             mist = tuple(round(250 * 0.95 + channel * 0.05) for channel in ink)
-            if rail:
-                scene.paste(mist, (0, 0, rail, height), _rail_mask(rail, height))
+            _, top, _, bottom = self.portrait_box
+            scene.paste(mist, (0, 0, rail, height), _rail_mask(rail, height, top, bottom))
             if rail < width:
                 draw = ImageDraw.Draw(scene, "RGBA")
-                draw.rectangle((rail, 0, width - 1, height - 1), fill=(*mist, 93))
-                draw.line((rail, 0, rail, height - 1), fill=(255, 255, 255, 175))
+                draw.rectangle((rail, 0, width - 1, height - 1), fill=(*mist, 48))
+                draw.line((rail, 0, rail, height - 1), fill=(255, 255, 255, 150))
             self.scene_key, self.scene = key, scene
 
         frame = self.scene.copy()

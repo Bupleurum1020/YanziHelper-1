@@ -14,7 +14,9 @@ class DDError(Exception):
 
 
 class DDInitializationError(DDError):
-    pass
+    def __init__(self, message="", *, cleanup_driver=None):
+        super().__init__(message)
+        self.cleanup_driver = cleanup_driver
 
 
 KEY_CODES = {
@@ -153,12 +155,14 @@ class PyDD:
                 raise DDInitializationError(f"DD驱动初始化失败，DD_btn(0) 返回 {result}")
         except Exception as exc:
             cleanup_error = ""
+            cleanup_driver = None
             try:
                 self.close()
             except DDError as cleanup_exc:
                 cleanup_error = f"；资源清理失败: {cleanup_exc}"
+                cleanup_driver = self
             raise DDInitializationError(
-                f"加载或初始化 DD DLL 失败: {path} ({exc}){cleanup_error}"
+                f"加载或初始化 DD DLL 失败: {path} ({exc}){cleanup_error}", cleanup_driver=cleanup_driver
             ) from exc
 
     @property

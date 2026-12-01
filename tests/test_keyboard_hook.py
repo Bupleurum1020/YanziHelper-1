@@ -1,5 +1,4 @@
 import ctypes
-import queue
 import threading
 import unittest
 from unittest.mock import patch
@@ -7,8 +6,10 @@ from unittest.mock import patch
 from keyboard_hook import (
     ERROR_INVALID_HOOK_HANDLE, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MAPVK_VK_TO_VSC_EX,
-    VK_CODES, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-    HookState, KeyboardHook,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, VK_CODES,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL,
+    WM_QUIT, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    HookState, InputEvents, KeyboardHook,
 )
 
 
@@ -84,8 +85,10 @@ class HookStateTests(unittest.TestCase):
 class FakeBackend:
     """Native API substitute: its message loop waits but never hooks real input."""
 
+    handles = {WH_KEYBOARD_LL: 0x123456789, WH_MOUSE_LL: 0x12345678A}
+
     def __init__(self, *, message_error=False, unhook_ok=True, install_ok=True,
-                 held_keys=(), unhook_error=0):
+                 held_keys=(), unhook_error=0, fail_install=None):
         self.user32 = self
         self.kernel32 = self
         self.callback_type = lambda callback: callback
@@ -97,6 +100,7 @@ class FakeBackend:
         self.message_error = message_error
         self.unhook_ok = unhook_ok
         self.install_ok = install_ok
+        self.fail_install = fail_install
         self.held_keys = set(held_keys)
         self.unhook_error = unhook_error
 
@@ -119,8 +123,8 @@ class FakeBackend:
         scans.update({VK_CODES["e"]: 0x12, VK_CODES["f3"]: 0x3D})
         return scans.get(vk, 0)
 
-    def SetWindowsHookExW(self, *args):
-        return 0x123456789 if self.install_ok else None
+    def SetWindowsHookExW(self, hook, *args):
+        return self.handles[hook] if self.install_ok and hook != self.fail_install else None
 
     def GetMessageW(self, *args):
         self.message_entered.set()
@@ -146,7 +150,7 @@ class FakeBackend:
 
 class KeyboardHookTests(unittest.TestCase):
     def setUp(self):
-        self.events = queue.Queue()
+        self.events = InputEvents()
         self.hook = KeyboardHook(self.events)
         self.hook.configure("f3", {"e"}, {"r"}, True)
 
@@ -155,6 +159,10 @@ class KeyboardHookTests(unittest.TestCase):
                                flags=flags | (0 if down else 0x80))
         return self.hook._callback(HC_ACTION, WM_KEYDOWN if down else WM_KEYUP,
                                    ctypes.addressof(event))
+
+    def callback_mouse(self, message, value, flags=0):
+        event = MSLLHOOKSTRUCT(mouseData=(value & 0xFFFF) << 16, flags=flags)
+        return self.hook._mouse_callback(HC_ACTION, message, ctypes.addressof(event))
 
     def test_modifier_chord_passes_full_hold_without_triggering(self):
         backend = self.hook._backend = FakeBackend()
@@ -170,7 +178,7 @@ class KeyboardHookTests(unittest.TestCase):
         self.assertEqual(self.callback_key(VK_CODES["e"], 0, True), 1)
         backend.held_keys.add(0x11)
         self.assertEqual(self.callback_key(VK_CODES["e"], 0, False), 1)
-        self.assertEqual(list(self.events.queue), [("press", "e"), ("release", "e")])
+        self.assertEqual(list(self.events.queue.values()), [("press", "e"), ("release", "e")])
 
     def test_close_wakes_blocked_loop_unhooks_and_joins(self):
         backend = FakeBackend()
@@ -179,11 +187,11 @@ class KeyboardHookTests(unittest.TestCase):
             self.assertTrue(backend.message_entered.wait(1))
             self.assertTrue(self.hook.close())
         self.assertIn((12345, WM_QUIT), backend.posts)
-        self.assertEqual(backend.unhooks, [0x123456789])
+        self.assertEqual(backend.unhooks, [backend.handles[WH_MOUSE_LL], backend.handles[WH_KEYBOARD_LL]])
         self.assertFalse(self.hook._thread.is_alive())
         self.assertIsNone(self.hook._callback_ref)
         self.assertTrue(self.hook.close())
-        self.assertEqual(len(backend.unhooks), 1)
+        self.assertEqual(len(backend.unhooks), 2)
 
     def test_failed_install_is_reported_and_thread_exits(self):
         with patch("keyboard_hook._Win32Backend", return_value=FakeBackend(install_ok=False)):
@@ -192,12 +200,22 @@ class KeyboardHookTests(unittest.TestCase):
         self.assertTrue(self.hook.close())
         self.assertEqual(self.events.get_nowait()[0], "error")
 
+    def test_mouse_install_failure_unhooks_keyboard_and_discards_both_callbacks(self):
+        backend = FakeBackend(fail_install=WH_MOUSE_LL)
+        with patch("keyboard_hook._Win32Backend", return_value=backend):
+            with self.assertRaises(OSError):
+                self.hook.start()
+        self.assertTrue(self.hook.close())
+        self.assertEqual(backend.unhooks, [backend.handles[WH_KEYBOARD_LL]])
+        self.assertIsNone(self.hook._mouse_callback_ref)
+        self.assertIsNone(self.hook._callback_ref)
+
     def test_message_loop_failure_still_removes_hook(self):
         backend = FakeBackend(message_error=True)
         with patch("keyboard_hook._Win32Backend", return_value=backend):
             self.hook.start()
             self.assertTrue(self.hook.close())
-        self.assertEqual(backend.unhooks, [0x123456789])
+        self.assertEqual(backend.unhooks, [backend.handles[WH_MOUSE_LL], backend.handles[WH_KEYBOARD_LL]])
         self.assertEqual(self.events.get_nowait()[0], "error")
 
     def test_failed_unhook_is_not_reported_as_success(self):
@@ -398,6 +416,94 @@ class KeyboardHookTests(unittest.TestCase):
         event.flags = 0
         self.assertEqual(self.hook._callback(HC_ACTION, WM_KEYUP, pointer), 1)
         self.assertEqual(self.events.get_nowait(), ("release", "e"))
+
+    def test_bound_mouse_hold_pairs_survive_disabling_and_ignore_injected_events(self):
+        backend = self.hook._backend = FakeBackend()
+        self.hook.configure("x2", {"x1"}, set(), True)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 1), 1)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 1), 1)
+        for flags in (LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED):
+            self.assertEqual(self.callback_mouse(WM_XBUTTONUP, 1, flags), 99)
+            self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 2, flags), 99)
+        self.assertEqual(self.events.get_nowait(), ("press", "x1"))
+        self.assertTrue(self.events.empty())
+        self.hook.configure("x2", {"x1"}, set(), False)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONUP, 1), 1)
+        self.assertEqual(self.events.get_nowait(), ("release", "x1"))
+        for message in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+            self.assertEqual(self.callback_mouse(message, 1), 99)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 2), 1)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONUP, 2), 1)
+        self.assertEqual(self.events.get_nowait(), ("press", "x2"))
+        self.assertEqual(self.events.get_nowait(), ("release", "x2"))
+        backend.held_keys.add(0x11)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 2), 99)
+        backend.held_keys.clear()
+        self.assertEqual(self.callback_mouse(WM_XBUTTONUP, 2), 99)
+        self.assertTrue(self.events.empty())
+
+    def test_wheel_quantizes_signed_substeps_and_keeps_first_and_latest_in_order(self):
+        self.hook._backend = FakeBackend()
+        self.hook.configure("f3", {"wheel_up", "wheel_down", "e"}, set(), True)
+        for delta in (45, 45, -30, 59):
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, delta), 1)
+        self.assertTrue(self.events.empty())
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 1), 1)
+        self.assertEqual(self.callback_key(VK_CODES["e"], 0, True), 1)
+        for _ in range(1000):
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, -240), 1)
+        first, pulse = self.events.get_nowait()
+        self.assertEqual((first, pulse.key, pulse.notches), ("wheel_first", "wheel_up", 1))
+        self.assertEqual(self.events.get_nowait(), ("press", "e"))
+        last, pulse = self.events.get_nowait()
+        self.assertEqual((last, pulse.key, pulse.notches), ("wheel", "wheel_down", 2))
+        self.assertTrue(self.events.empty())
+
+    def test_unbound_modified_or_injected_wheel_cannot_trigger(self):
+        backend = self.hook._backend = FakeBackend()
+        self.hook.configure("f3", {"wheel_up"}, set(), True)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, -120), 99)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 60), 1)
+        backend.held_keys.add(0x10)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 120), 99)
+        backend.held_keys.clear()
+        for flag in (LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED):
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 120, flag), 99)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 60), 1)
+        self.assertTrue(self.events.empty())
+        self.hook.configure("f3", {"wheel_up"}, set(), False, clear_inputs=True)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 120), 99)
+
+    def test_capture_consumes_next_mouse_input_without_triggering_or_leaking_hold(self):
+        self.hook._backend = FakeBackend()
+        self.hook.configure("", set(), set(), False, capture_mouse=True)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 40), 1)
+        self.assertTrue(self.events.empty())
+        self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 2), 1)
+        self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 240), 1)
+        self.assertEqual(self.events.get_nowait(), ("capture", "x2"))
+        self.hook.configure("x2", set(), set(), False, clear_inputs=True)
+        self.assertEqual(self.callback_mouse(WM_XBUTTONUP, 2), 1)
+        self.assertTrue(self.events.empty())
+        self.assertEqual(self.callback_mouse(WM_XBUTTONDOWN, 2), 1)
+        self.assertEqual(self.events.get_nowait(), ("press", "x2"))
+
+    def test_wheel_toggle_debounces_burst_across_enable_and_clears_pending_skill_input(self):
+        self.hook._backend = FakeBackend()
+        self.hook.configure("wheel_up", {"wheel_down"}, set(), False)
+        with patch("keyboard_hook.monotonic", side_effect=(1, 1.01, 1.02, 1.30)):
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 600), 1)
+            self.assertEqual(self.events.get_nowait(), ("wheel_control", "wheel_up"))
+            self.hook.configure("wheel_up", {"wheel_down"}, set(), True)
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 120), 1)
+            self.assertTrue(self.events.empty())
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, -240), 1)
+            self.events.put(("error", "keep this"))
+            self.hook.configure("wheel_up", {"wheel_down"}, set(), False, clear_inputs=True)
+            self.assertEqual(self.events.get_nowait(), ("error", "keep this"))
+            self.assertTrue(self.events.empty())
+            self.assertEqual(self.callback_mouse(WM_MOUSEWHEEL, 120), 1)
+            self.assertEqual(self.events.get_nowait(), ("wheel_control", "wheel_up"))
 
 
 if __name__ == "__main__":
